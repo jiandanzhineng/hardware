@@ -1,4 +1,3 @@
-如需使用idf.py，要先激活环境
-C:\Users\46907\esp\v5.2.3\esp-idf\export.ps1
+记忆规则见 `E:\smart\AGENTS.md`。项目记忆入口：`docs/note.md`、`docs/adr/INDEX.md`；环境配置见 `docs/user-config.md`（激活 ESP-IDF 的命令也在那里）。
 
 如需发版请先查看 docs\agent\发版.md
