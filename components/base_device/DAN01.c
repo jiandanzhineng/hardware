@@ -336,7 +336,9 @@ static esp_err_t init_as201(void)
 
 static void send_as201_command(uint8_t command)
 {
-    uint8_t frame[] = {0xfa, 0xfb, 0x02, command, command, 0xfc, 0xfd};
+    uint8_t frame[] = {
+        0xfa, 0xfb, 0x03, command, 0x01, (uint8_t)(command + 0x01), 0xfc, 0xfd,
+    };
     int written = uart_write_bytes(AS201_UART, frame, sizeof(frame));
     if (written != (int)sizeof(frame)) {
         ESP_LOGE(TAG, "Failed to send AS201 command 0x%02x", command);
