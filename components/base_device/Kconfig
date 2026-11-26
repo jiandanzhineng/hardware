@@ -60,6 +60,11 @@ menu "Device Selectionaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 			bool "DAN01"
 			help
 				DAN01 ten-axis attitude sensor (HLK-AS201)
+
+		config DEVICE_SK02
+			bool "SK02"
+			help
+				SK02 smart pulse lock device
 	endchoice
 
 endmenu

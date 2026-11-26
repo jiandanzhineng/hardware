@@ -16,6 +16,7 @@
 #define DEVICE_CUNZHI01 9
 #define DEVICE_RT01 10
 #define DEVICE_DAN01 11
+#define DEVICE_SK02 12
 
 
 #ifdef CONFIG_DEVICE_TD01
@@ -85,6 +86,15 @@
     #define CONNECTED_LED GPIO_NUM_10
 #endif
 
+#ifdef CONFIG_DEVICE_SK02
+    #define DEVICE_TYPE_INDEX DEVICE_SK02
+    #define DEVICE_TYPE_NAME "SK02"
+    #define CONNECTED_LED GPIO_NUM_4
+    #define CONNECTED_LED_HIGH_ENABLE
+    #define CONNECTED_LED_IDLE_BREATHING 1
+    #define DEVICE_CUSTOM_SLEEP_MODE 1
+#endif
+
 
 #ifdef CONNECTED_LED_HIGH_ENABLE
     #define CONNECTED_CLOSED_LED_LEVEL 0
@@ -147,3 +157,4 @@ void update_last_msg_time(void);
 void device_update_property_int(const char *name, int v);
 void device_update_property_float(const char *name, float v);
 void device_update_property_string(const char *name, const char *v);
+void device_led_force_off(void);

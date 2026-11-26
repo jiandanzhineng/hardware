@@ -40,6 +40,10 @@ if(CONFIG_DEVICE_DAN01)
     list(APPEND srcs "DAN01.c")
 endif()
 
+if(CONFIG_DEVICE_SK02)
+    list(APPEND srcs "SK02.c")
+endif()
+
 
 idf_component_register(SRCS "${srcs}"
                         INCLUDE_DIRS "include"

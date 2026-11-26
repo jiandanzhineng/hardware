@@ -1212,6 +1212,44 @@ class DAN01Device(BaseVirtualDevice):
                 time.sleep(1)
 
 
+class SK02Device(BaseVirtualDevice):
+    """SK02 脉冲电磁锁设备。"""
+
+    def __init__(self, device_id: str, **kwargs):
+        super().__init__(device_id, "SK02", **kwargs)
+        self.properties.update({
+            "open": {"value": 1, "readable": True, "writeable": True},
+            "button0": {"value": 0, "readable": True, "writeable": False},
+            "button1": {"value": 0, "readable": True, "writeable": False},
+        })
+        self.properties["battery"]["value"] = 0
+        self._last_pulse_ts = 0.0
+
+    def _device_init(self):
+        self.logger.info("SK02 device initialized - unlocked (open=1)")
+
+    def _trigger_unlock_pulse(self, source: str):
+        now = time.monotonic()
+        if now - self._last_pulse_ts < 3.0:
+            self.logger.warning(f"SK02 unlock pulse rejected (source={source}): cooldown")
+            return
+        self._last_pulse_ts = now
+        self.logger.info(f"SK02 unlock pulse 500ms (source={source})")
+
+    def _on_property_changed(self, property_name: str, value: Any, msg_id: int):
+        if property_name == "open":
+            unlocked = 1 if value else 0
+            self.properties["open"]["value"] = unlocked
+            if unlocked:
+                self._trigger_unlock_pulse("set_open")
+            else:
+                self.logger.info("SK02 locked (open=0)")
+
+    def _on_action(self, data: Dict[str, Any]):
+        if data.get("action") == "unlock":
+            self._trigger_unlock_pulse("action_unlock")
+
+
 if __name__ == "__main__":
     # 测试代码
     devices = []

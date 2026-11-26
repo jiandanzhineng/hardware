@@ -58,6 +58,69 @@ static esp_timer_handle_t led_blink_timer = NULL;
 static esp_timer_handle_t led_off_timer = NULL;
 static bool led_blink_active = false;
 static bool led_state = false;
+#ifdef CONNECTED_LED_IDLE_BREATHING
+#define CONNECTED_LED_LEDC_MODE      LEDC_LOW_SPEED_MODE
+#define CONNECTED_LED_LEDC_TIMER     LEDC_TIMER_1
+#define CONNECTED_LED_LEDC_CHANNEL   LEDC_CHANNEL_1
+#define CONNECTED_LED_LEDC_DUTY_RES  LEDC_TIMER_10_BIT
+#define CONNECTED_LED_LEDC_MAX_DUTY  ((1U << 10) - 1U)
+static esp_timer_handle_t led_breath_timer = NULL;
+static bool led_breath_active = false;
+static uint32_t led_breath_step = 0;
+
+static void led_set_brightness(uint32_t brightness)
+{
+    if (brightness > CONNECTED_LED_LEDC_MAX_DUTY) {
+        brightness = CONNECTED_LED_LEDC_MAX_DUTY;
+    }
+    uint32_t duty = (CONNECTED_CLOSED_LED_LEVEL == 0)
+                        ? brightness
+                        : (CONNECTED_LED_LEDC_MAX_DUTY - brightness);
+    ledc_set_duty(CONNECTED_LED_LEDC_MODE, CONNECTED_LED_LEDC_CHANNEL, duty);
+    ledc_update_duty(CONNECTED_LED_LEDC_MODE, CONNECTED_LED_LEDC_CHANNEL);
+}
+
+static void led_breath_callback(void *arg)
+{
+    (void)arg;
+    if (!led_breath_active) {
+        return;
+    }
+    uint32_t step = led_breath_step % 100U;
+    led_breath_step = (step + 1U) % 100U;
+    uint32_t tri = (step < 50U) ? step : (99U - step);
+    // 平滑二次曲线，避免灭透，呈现柔和呼吸效果（周期约 3 秒）
+    uint32_t brightness = 16U + (tri * tri * 700U) / (49U * 49U);
+    led_set_brightness(brightness);
+}
+
+static void led_stop_breathing(void)
+{
+    led_breath_active = false;
+    if (led_breath_timer) {
+        esp_timer_stop(led_breath_timer);
+    }
+}
+
+static void led_start_breathing(void)
+{
+    if (led_breath_timer == NULL) {
+        const esp_timer_create_args_t breath_timer_args = {
+            .callback = &led_breath_callback,
+            .name = "led_breath"
+        };
+        esp_timer_create(&breath_timer_args, &led_breath_timer);
+    }
+    led_blink_active = false;
+    if (led_blink_timer) {
+        esp_timer_stop(led_blink_timer);
+    }
+    led_breath_step = 0;
+    led_breath_active = true;
+    esp_timer_stop(led_breath_timer);
+    esp_timer_start_periodic(led_breath_timer, 30000);  // 30ms 步进
+}
+#endif
 #endif
 
 
@@ -66,28 +129,61 @@ static void led_blink_callback(void* arg)
 {
     if (led_blink_active) {
         led_state = !led_state;
+#ifdef CONNECTED_LED_IDLE_BREATHING
+        led_set_brightness(led_state ? CONNECTED_LED_LEDC_MAX_DUTY : 0U);
+#else
         gpio_set_level(CONNECTED_LED, led_state ? !CONNECTED_CLOSED_LED_LEVEL : CONNECTED_CLOSED_LED_LEVEL);
+#endif
     }
 }
 
 static void led_off_callback(void* arg)
 {
     led_blink_active = false;
-    gpio_set_level(CONNECTED_LED, CONNECTED_CLOSED_LED_LEVEL);  // 关闭LED
     if (led_blink_timer) {
         esp_timer_stop(led_blink_timer);
     }
+#ifdef CONNECTED_LED_IDLE_BREATHING
+    led_start_breathing();
+#else
+    gpio_set_level(CONNECTED_LED, CONNECTED_CLOSED_LED_LEVEL);  // 关闭LED
+#endif
 }
 
 static void led_init(void)
 {
+#ifdef CONNECTED_LED_IDLE_BREATHING
+    ledc_timer_config_t ledc_timer = {
+        .speed_mode = CONNECTED_LED_LEDC_MODE,
+        .duty_resolution = CONNECTED_LED_LEDC_DUTY_RES,
+        .timer_num = CONNECTED_LED_LEDC_TIMER,
+        .freq_hz = 5000,
+        .clk_cfg = LEDC_AUTO_CLK,
+    };
+    ledc_timer_config(&ledc_timer);
+
+    ledc_channel_config_t ledc_channel = {
+        .gpio_num = CONNECTED_LED,
+        .speed_mode = CONNECTED_LED_LEDC_MODE,
+        .channel = CONNECTED_LED_LEDC_CHANNEL,
+        .intr_type = LEDC_INTR_DISABLE,
+        .timer_sel = CONNECTED_LED_LEDC_TIMER,
+        .duty = (CONNECTED_CLOSED_LED_LEVEL == 0) ? 0U : CONNECTED_LED_LEDC_MAX_DUTY,
+        .hpoint = 0,
+    };
+    ledc_channel_config(&ledc_channel);
+#else
     gpio_reset_pin(CONNECTED_LED);
     gpio_set_direction(CONNECTED_LED, GPIO_MODE_OUTPUT);
     gpio_set_level(CONNECTED_LED, CONNECTED_CLOSED_LED_LEVEL);  // 初始状态关闭
+#endif
 }
 
 static void led_start_blink(void)
 {
+#ifdef CONNECTED_LED_IDLE_BREATHING
+    led_stop_breathing();
+#endif
     if (led_blink_timer == NULL) {
         const esp_timer_create_args_t blink_timer_args = {
             .callback = &led_blink_callback,
@@ -109,11 +205,15 @@ static void led_constant_on_then_off(void)
     if (led_blink_timer) {
         esp_timer_stop(led_blink_timer);
     }
-    
+#ifdef CONNECTED_LED_IDLE_BREATHING
+    led_stop_breathing();
+    led_set_brightness(CONNECTED_LED_LEDC_MAX_DUTY);
+#else
     // 常亮
     gpio_set_level(CONNECTED_LED, !CONNECTED_CLOSED_LED_LEVEL);  // 点亮LED
+#endif
     
-    // 创建10秒后关闭的定时器
+    // 创建10秒后关闭(或转呼吸)的定时器
     if (led_off_timer == NULL) {
         const esp_timer_create_args_t off_timer_args = {
             .callback = &led_off_callback,
@@ -122,11 +222,14 @@ static void led_constant_on_then_off(void)
         esp_timer_create(&off_timer_args, &led_off_timer);
     }
     esp_timer_stop(led_off_timer);
-    esp_timer_start_once(led_off_timer, 10000000);  // 10秒后关闭
+    esp_timer_start_once(led_off_timer, 10000000);  // 10秒后关闭/转呼吸
 }
 
 static void led_fast_blink_for_three_seconds(void)
 {
+#ifdef CONNECTED_LED_IDLE_BREATHING
+    led_stop_breathing();
+#endif
     if (led_blink_timer == NULL) {
         const esp_timer_create_args_t blink_timer_args = {
             .callback = &led_blink_callback,
@@ -146,11 +249,34 @@ static void led_fast_blink_for_three_seconds(void)
     esp_timer_stop(led_off_timer);
     led_blink_active = true;
     led_state = false;
+#ifdef CONNECTED_LED_IDLE_BREATHING
+    led_set_brightness(CONNECTED_LED_LEDC_MAX_DUTY);
+#else
     gpio_set_level(CONNECTED_LED, !CONNECTED_CLOSED_LED_LEVEL);
+#endif
     esp_timer_start_periodic(led_blink_timer, 100000);
     esp_timer_start_once(led_off_timer, 3000000);
 }
 #endif
+
+void device_led_force_off(void)
+{
+#ifdef CONNECTED_LED
+    led_blink_active = false;
+    if (led_blink_timer) {
+        esp_timer_stop(led_blink_timer);
+    }
+    if (led_off_timer) {
+        esp_timer_stop(led_off_timer);
+    }
+#ifdef CONNECTED_LED_IDLE_BREATHING
+    led_stop_breathing();
+    led_set_brightness(0U);
+#else
+    gpio_set_level(CONNECTED_LED, CONNECTED_CLOSED_LED_LEVEL);
+#endif
+#endif
+}
 
 static void heartbeat_task(void *arg)
 {
@@ -225,6 +351,9 @@ done:
 
 static void sleep_check_task(void *arg){
     (void)arg;
+#ifdef DEVICE_CUSTOM_SLEEP_MODE
+    bool sleep_handled = false;
+#endif
     while(1) {
         #ifndef BATTERY_CLOSE_EN
         uint8_t BatteryVoltagePer;
@@ -234,10 +363,18 @@ static void sleep_check_task(void *arg){
         vTaskDelay(pdMS_TO_TICKS(10000));
         ESP_LOGI(TAG, "uptime: %lld, no message time: %lld/%d", esp_timer_get_time() / 1000000, esp_timer_get_time() / 1000000 - last_msg_time, sleep_time_property.value.int_value);
         if(esp_timer_get_time() / 1000000 - last_msg_time > sleep_time_property.value.int_value){
+#ifdef DEVICE_CUSTOM_SLEEP_MODE
+            if (!sleep_handled) {
+                sleep_handled = true;
+                ESP_LOGI(TAG, "long time no message, invoking custom sleep mode");
+                on_device_before_sleep();
+            }
+#else
             ESP_LOGI(TAG, "long time no message, deep sleep");
             on_device_before_sleep();
             vTaskDelay(pdMS_TO_TICKS(1000));
             esp_deep_sleep_start();
+#endif
         }
     }
 
