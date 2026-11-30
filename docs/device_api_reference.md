@@ -562,6 +562,34 @@ HEX 字节顺序与 AS201 数据段一致。上层按小端 `int16` 解码后，
 
 ---
 
+## HX01 呼吸监测模块
+
+**设备类型**: `HX01`
+**描述**: 基于 ESP32-C3 与驻极体咪头放大电路的板端实时呼吸监测模块，支持呼气/吸气/无呼吸识别、气流强度上报、底噪校准与按键事件。
+
+### 设备属性
+
+| 属性名 | 类型 | 读写权限 | 描述 | 默认值 | 范围/单位 |
+| --- | --- | --- | --- | --- | --- |
+| `report_delay_ms` | int | 读写 | 周期更新间隔 | 200 | 50-10000 ms |
+| `breath_state` | int | 只读 | 当前呼吸状态 | 0 | 0=无呼吸，1=呼气，2=吸气 |
+| `breath_intensity` | int | 只读 | 当前呼吸气流强度 | 0 | 0-100 |
+| `sensitivity` | int | 读写 | 呼吸识别灵敏度（存 NVS） | 50 | 0-100 |
+| `breath_action_en` | int | 读写 | 呼吸切换 `action` 事件开关（存 NVS） | 0 | 0=关闭，1=开启 |
+| `button0` | int | 只读 | 板载按键 SW2 状态 | 0 | 0=松开，1=按下 |
+
+状态变化时立即推送 `update` 并同步 BLE GATT；连续静默（`breath_state=0` 且 `breath_intensity=0`）超过 3 秒后暂停周期 `update` 节能，检测到呼吸立即恢复。
+
+### 设备动作
+
+```json
+{"method":"action","action":"calibrate_noise"}
+```
+
+按键下降沿上报 `{"method":"action","action":"key_clicked"}`；当 `breath_action_en=1` 时，呼吸状态切换额外上报 `exhale_start` / `inhale_start` / `breath_stop`。
+
+---
+
 ## MQTT通信协议
 
 ### 主题格式

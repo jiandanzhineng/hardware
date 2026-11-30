@@ -1212,6 +1212,73 @@ class DAN01Device(BaseVirtualDevice):
                 time.sleep(1)
 
 
+class HX01Device(BaseVirtualDevice):
+    """HX01 呼吸监测模块。"""
+
+    def __init__(self, device_id: str, **kwargs):
+        super().__init__(device_id, "HX01", **kwargs)
+        self.properties.update({
+            "report_delay_ms": {"value": 200, "readable": True, "writeable": True},
+            "breath_state": {"value": 0, "readable": True, "writeable": False},
+            "breath_intensity": {"value": 0, "readable": True, "writeable": False},
+            "sensitivity": {"value": 50, "readable": True, "writeable": True},
+            "breath_action_en": {"value": 0, "readable": True, "writeable": True},
+            "button0": {"value": 0, "readable": True, "writeable": False},
+        })
+        self.calibrating_noise = False
+        self._breath_thread = None
+
+    def _device_init(self):
+        self._breath_thread = threading.Thread(target=self._breath_loop, daemon=True)
+        self._breath_thread.start()
+
+    def _on_property_changed(self, property_name: str, value: Any, msg_id: int):
+        if property_name == "report_delay_ms":
+            self.properties[property_name]["value"] = max(50, min(10000, int(value)))
+        elif property_name == "sensitivity":
+            self.properties[property_name]["value"] = max(0, min(100, int(value)))
+        elif property_name == "breath_action_en":
+            self.properties[property_name]["value"] = 1 if int(value) != 0 else 0
+
+    def _on_action(self, data: Dict[str, Any]):
+        if data.get("action") == "calibrate_noise":
+            self.calibrating_noise = True
+
+    def _breath_loop(self):
+        started = time.monotonic()
+        last_state = 0
+        while self.running:
+            try:
+                phase = (time.monotonic() - started) % 5.0
+                if phase < 1.8:
+                    state, intensity = 2, int(round(65 * math.sin(math.pi * phase / 1.8)))
+                elif phase < 2.2:
+                    state, intensity = 0, 0
+                elif phase < 4.2:
+                    state, intensity = 1, int(round(75 * math.sin(math.pi * (phase - 2.2) / 2.0)))
+                else:
+                    state, intensity = 0, 0
+
+                self.properties["breath_state"]["value"] = state
+                self.properties["breath_intensity"]["value"] = intensity
+
+                if state != last_state and self.properties["breath_action_en"]["value"]:
+                    action = {1: "exhale_start", 2: "inhale_start", 0: "breath_stop"}[state]
+                    self._publish_message({"method": "action", "action": action})
+                last_state = state
+
+                self._publish_message({
+                    "method": "update",
+                    "breath_state": state,
+                    "breath_intensity": intensity,
+                    "button0": self.properties["button0"]["value"],
+                })
+                time.sleep(self.properties["report_delay_ms"]["value"] / 1000.0)
+            except Exception as e:
+                self.logger.error(f"HX01 loop error: {e}")
+                time.sleep(1)
+
+
 if __name__ == "__main__":
     # 测试代码
     devices = []

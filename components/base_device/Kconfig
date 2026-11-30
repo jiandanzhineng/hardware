@@ -60,6 +60,11 @@ menu "Device Selectionaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 			bool "DAN01"
 			help
 				DAN01 ten-axis attitude sensor (HLK-AS201)
+
+		config DEVICE_HX01
+			bool "HX01"
+			help
+				HX01 breath monitoring module (MIC ADC + on-device DSP)
 	endchoice
 
 endmenu

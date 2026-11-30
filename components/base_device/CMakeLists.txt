@@ -40,10 +40,14 @@ if(CONFIG_DEVICE_DAN01)
     list(APPEND srcs "DAN01.c")
 endif()
 
+if(CONFIG_DEVICE_HX01)
+    list(APPEND srcs "HX01.c" "hx01_dsp.c")
+endif()
+
 
 idf_component_register(SRCS "${srcs}"
                         INCLUDE_DIRS "include"
-                        REQUIRES "mqtt" "esp_wifi" "json" "button" "Battery" "nvs_flash" "app_update" "ota_update" "driver" "vfs" "esp_hw_support")
+                        REQUIRES "mqtt" "esp_wifi" "json" "button" "Battery" "nvs_flash" "app_update" "ota_update" "driver" "vfs" "esp_hw_support" "esp_adc")
 
 
 

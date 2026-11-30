@@ -2,6 +2,7 @@
 build
 build_rt01
 build_dan01
+build_hx01
 *.zip
 *.pyc
 managed_components
@@ -11,6 +12,7 @@ sdkconfig.old
 sdkconfig.bak*
 sdkconfig.rt01
 sdkconfig.dan01
+sdkconfig.hx01
 
 *.log
 

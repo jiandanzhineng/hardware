@@ -16,6 +16,7 @@
 #define DEVICE_CUNZHI01 9
 #define DEVICE_RT01 10
 #define DEVICE_DAN01 11
+#define DEVICE_HX01 12
 
 
 #ifdef CONFIG_DEVICE_TD01
@@ -83,6 +84,12 @@
     #define DEVICE_TYPE_INDEX DEVICE_DAN01
     #define DEVICE_TYPE_NAME "DAN01"
     #define CONNECTED_LED GPIO_NUM_10
+#endif
+
+#ifdef CONFIG_DEVICE_HX01
+    #define DEVICE_TYPE_INDEX DEVICE_HX01
+    #define DEVICE_TYPE_NAME "HX01"
+    #define CONNECTED_LED GPIO_NUM_7
 #endif
 
 
