@@ -20,6 +20,8 @@
 
 __attribute__((weak)) void device_ble_update_property(int index) {}
 __attribute__((weak)) void device_ble_send_message(const char *message) {}
+__attribute__((weak)) bool ble_ota_is_active(void) { return false; }
+__attribute__((weak)) void on_device_safe_stop(void) {}
 
 static const char *TAG = "base_device";
 static const esp_app_desc_t *app_desc = NULL;
@@ -208,7 +210,10 @@ esp_err_t device_first_ready(void)
     #endif
 
     // Confirm the image and signal readiness only after all initialization succeeds.
-    ota_mark_app_valid();
+    esp_err_t ota_err = ota_mark_app_valid();
+    if (ota_err != ESP_OK) {
+        ESP_LOGE(TAG, "First-ready image confirmation failed: %s", esp_err_to_name(ota_err));
+    }
 #ifdef CONNECTED_LED
     led_constant_on_then_off();
 #endif
@@ -233,10 +238,18 @@ static void sleep_check_task(void *arg){
         #endif
         vTaskDelay(pdMS_TO_TICKS(10000));
         ESP_LOGI(TAG, "uptime: %lld, no message time: %lld/%d", esp_timer_get_time() / 1000000, esp_timer_get_time() / 1000000 - last_msg_time, sleep_time_property.value.int_value);
+        if (ble_ota_is_active() || ota_is_in_progress()) {
+            update_last_msg_time();
+            continue;
+        }
         if(esp_timer_get_time() / 1000000 - last_msg_time > sleep_time_property.value.int_value){
             ESP_LOGI(TAG, "long time no message, deep sleep");
             on_device_before_sleep();
             vTaskDelay(pdMS_TO_TICKS(1000));
+            if (ble_ota_is_active() || ota_is_in_progress()) {
+                update_last_msg_time();
+                continue;
+            }
             esp_deep_sleep_start();
         }
     }
@@ -485,6 +498,42 @@ void device_handle_receive(char *topic, int topic_len, char *data, int data_len)
 void mqtt_msg_process(char *topic, int topic_len, char *data, int data_len)
 {
     device_handle_receive(topic, topic_len, data, data_len);
+}
+
+void device_safe_stop_outputs(void)
+{
+    static const char *const output_names[] = {
+        "game_mode", "shock", "voltage", "power", "motor", "pump", "deflate",
+    };
+    bool ready = device_is_ready();
+    if (s_receive_mutex) {
+        xSemaphoreTakeRecursive(s_receive_mutex, portMAX_DELAY);
+    }
+    for (size_t n = 0; n < sizeof(output_names) / sizeof(output_names[0]); ++n) {
+        for (int i = 0; i < device_properties_num; ++i) {
+            device_property_t *p = device_properties[i];
+            if (!p->writeable || strcmp(p->name, output_names[n]) != 0 ||
+                (p->value_type != PROPERTY_TYPE_INT && p->value_type != PROPERTY_TYPE_FLOAT)) {
+                continue;
+            }
+            if (ready) {
+                cJSON *zero = cJSON_CreateNumber(0);
+                // Safe stop must still invoke the setter if the heap is exhausted.
+                cJSON zero_fallback = {.type = cJSON_Number};
+                set_property(p->name, zero ? zero : &zero_fallback, 0);
+                cJSON_Delete(zero);
+            } else if (p->value_type == PROPERTY_TYPE_INT) {
+                p->value.int_value = 0;
+            } else {
+                p->value.float_value = 0.0f;
+            }
+            break;
+        }
+    }
+    on_device_safe_stop();
+    if (s_receive_mutex) {
+        xSemaphoreGiveRecursive(s_receive_mutex);
+    }
 }
 
 esp_err_t set_property(char *property_name, cJSON *property_value, int msg_id)

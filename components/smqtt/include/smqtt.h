@@ -29,3 +29,5 @@ extern volatile bool smqtt_connected;
 
 void mqtt_app_start(void);
 void mqtt_app_stop(void);
+// Stop the client and worker. Do not call from the worker or another stop waiter.
+esp_err_t smqtt_stop_and_wait(uint32_t timeout_ms);

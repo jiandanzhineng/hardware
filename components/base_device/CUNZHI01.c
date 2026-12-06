@@ -338,15 +338,19 @@ void on_mqtt_msg_process(char *topic, cJSON *root) {
     // Standard processing
 }
 
-void on_device_before_sleep(void) {
-    // Reset game mode
+void on_device_safe_stop(void) {
     game_mode_property.value.int_value = 0;
-    
-    // Turn off outputs
+    shock_property.value.int_value = 0;
+    voltage_property.value.int_value = 0;
+    power_property.value.int_value = 0;
     motor_control(0);
     boost_control(0);
     gpio_set_level(GPIO_PULSE_DIR_A, 0);
     gpio_set_level(GPIO_PULSE_DIR_B, 0);
+}
+
+void on_device_before_sleep(void) {
+    on_device_safe_stop();
     gpio_set_level(GPIO_BAT_EN, 0);
 }
 

@@ -52,6 +52,9 @@ static uint8_t s_smqtt_rx_queue_storage[SMQTT_RX_QUEUE_LEN * sizeof(smqtt_rx_ite
 static QueueHandle_t s_smqtt_rx_queue = NULL;
 static StaticSemaphore_t s_smqtt_pub_done_sem_buf;
 static SemaphoreHandle_t s_smqtt_pub_done_sem = NULL;
+static StaticSemaphore_t s_smqtt_stopped_sem_buf;
+static SemaphoreHandle_t s_smqtt_stopped_sem;
+static bool s_smqtt_stop_waiting;
 static TaskHandle_t smqtt_start_task_handle = NULL;
 static bool smqtt_running = false;
 static uint32_t smqtt_generation = 0;
@@ -84,6 +87,9 @@ static void smqtt_ensure_primitives_locked(void)
     }
     if (s_smqtt_pub_done_sem == NULL) {
         s_smqtt_pub_done_sem = xSemaphoreCreateBinaryStatic(&s_smqtt_pub_done_sem_buf);
+    }
+    if (s_smqtt_stopped_sem == NULL) {
+        s_smqtt_stopped_sem = xSemaphoreCreateBinaryStatic(&s_smqtt_stopped_sem_buf);
     }
 }
 
@@ -485,9 +491,11 @@ static void smqtt_start_client_on_current_broker_task(void *arg)
 
             if (client_to_destroy == NULL) {
                 smqtt_drain_rx_queue();
-                smqtt_start_task_handle = NULL;
-                _lock_release(&s_smqtt_lock);
                 ESP_LOGI(TAG, "smqtt_start_task stopped");
+                smqtt_running = false;
+                smqtt_start_task_handle = NULL;
+                xSemaphoreGive(s_smqtt_stopped_sem);
+                _lock_release(&s_smqtt_lock);
                 vTaskDelete(NULL);
                 return;
             }
@@ -499,9 +507,11 @@ static void smqtt_start_client_on_current_broker_task(void *arg)
             _lock_acquire(&s_smqtt_lock);
             if (!smqtt_running || g_device_mode == MODE_BLE) {
                 smqtt_drain_rx_queue();
-                smqtt_start_task_handle = NULL;
-                _lock_release(&s_smqtt_lock);
                 ESP_LOGI(TAG, "smqtt_start_task stopped");
+                smqtt_running = false;
+                smqtt_start_task_handle = NULL;
+                xSemaphoreGive(s_smqtt_stopped_sem);
+                _lock_release(&s_smqtt_lock);
                 vTaskDelete(NULL);
                 return;
             }
@@ -654,9 +664,9 @@ void mqtt_app_start(void)
     }
 
     _lock_acquire(&s_smqtt_lock);
-    if (g_device_mode == MODE_BLE) {
+    if (g_device_mode == MODE_BLE || s_smqtt_stop_waiting) {
         _lock_release(&s_smqtt_lock);
-        ESP_LOGI(TAG, "Abort mqtt_app_start: switched to BLE mode");
+        ESP_LOGI(TAG, "Abort mqtt_app_start: BLE mode or synchronous stop");
         return;
     }
 
@@ -691,11 +701,9 @@ void mqtt_app_start(void)
     _lock_release(&s_smqtt_lock);
 }
 
-void mqtt_app_stop(void)
+// Caller holds s_smqtt_lock.
+static void smqtt_request_stop_locked(void)
 {
-    ESP_LOGI(TAG, "mqtt_app_stop");
-
-    _lock_acquire(&s_smqtt_lock);
     smqtt_running = false;
     smqtt_generation++;
     smqtt_connecting = false;
@@ -705,5 +713,47 @@ void mqtt_app_stop(void)
     mqtt_broker_count = 1;
     mqtt_broker_index = 0;
     smqtt_wake_worker_locked();
+}
+
+void mqtt_app_stop(void)
+{
+    ESP_LOGI(TAG, "mqtt_app_stop");
+    _lock_acquire(&s_smqtt_lock);
+    smqtt_request_stop_locked();
     _lock_release(&s_smqtt_lock);
+}
+
+esp_err_t smqtt_stop_and_wait(uint32_t timeout_ms)
+{
+    _lock_acquire(&s_smqtt_lock);
+    TaskHandle_t worker = smqtt_start_task_handle;
+    if (s_smqtt_stop_waiting || (worker && worker == xTaskGetCurrentTaskHandle())) {
+        _lock_release(&s_smqtt_lock);
+        return ESP_ERR_INVALID_STATE;
+    }
+    smqtt_ensure_primitives_locked();
+    s_smqtt_stop_waiting = true;
+    // A pending signal can also mean the worker just exited via mqtt_app_stop().
+    bool needs_grace = xSemaphoreTake(s_smqtt_stopped_sem, 0) == pdTRUE;
+    smqtt_request_stop_locked();
+    _lock_release(&s_smqtt_lock);
+
+    if (worker) {
+        (void)xSemaphoreTake(s_smqtt_stopped_sem, pdMS_TO_TICKS(timeout_ms));
+    }
+
+    _lock_acquire(&s_smqtt_lock);
+    bool stopped = smqtt_start_task_handle == NULL;
+    // Consume a signal if the worker exited just as the wait timed out.
+    (void)xSemaphoreTake(s_smqtt_stopped_sem, 0);
+    _lock_release(&s_smqtt_lock);
+
+    if (stopped && (worker || needs_grace)) {
+        // Let the worker self-delete and Idle reclaim its stack and TCB.
+        vTaskDelay(pdMS_TO_TICKS(SMQTT_POST_STOP_GRACE_MS));
+    }
+    _lock_acquire(&s_smqtt_lock);
+    s_smqtt_stop_waiting = false;
+    _lock_release(&s_smqtt_lock);
+    return stopped ? ESP_OK : ESP_ERR_TIMEOUT;
 }

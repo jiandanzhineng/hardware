@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdbool.h>
 #include "esp_err.h"
 
 #ifdef __cplusplus
@@ -17,13 +18,18 @@ extern "C" {
  */
 void ota_perform_update(const char *url);
 
+/** Shared Wi-Fi/BLE OTA lock. Only the successful acquirer may release it. */
+bool ota_try_begin(void);
+void ota_release_lock(void);
+bool ota_is_in_progress(void);
+
 /**
  * @brief Mark the current running app as valid to cancel rollback
  * 
  * This should be called after the device has successfully booted and verified its functionality
  * (e.g. connected to Wi-Fi/MQTT).
  */
-void ota_mark_app_valid(void);
+esp_err_t ota_mark_app_valid(void);
 
 #ifdef __cplusplus
 }

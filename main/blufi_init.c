@@ -14,6 +14,7 @@
 #include "esp_bt.h"
 #include "esp_bt_main.h"
 #include "esp_bt_device.h"
+#include "device_ble_service.h"
 #endif
 
 #ifdef CONFIG_BT_NIMBLE_ENABLED
@@ -92,10 +93,16 @@ esp_err_t esp_blufi_host_deinit(void)
 
 }
 
+static void app_ble_gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param)
+{
+    esp_blufi_gap_event_handler(event, param);
+    device_ble_service_handle_gap_event(event, param);
+}
+
 esp_err_t esp_blufi_gap_register_callback(void)
 {
    int rc;
-   rc = esp_ble_gap_register_callback(esp_blufi_gap_event_handler);
+   rc = esp_ble_gap_register_callback(app_ble_gap_event_handler);
     if(rc){
         return rc;
     }

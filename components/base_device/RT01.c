@@ -183,7 +183,8 @@ static void apply_air(void)
     bool deflate = deflate_property.value.int_value != 0;
     bool pump = false;
     if (!deflate && s_pressure > min_pressure_property.value.float_value) {
-        if (s_suck_hold || s_pressure > target_pressure_property.value.float_value) {
+        float target = target_pressure_property.value.float_value;
+        if (s_suck_hold || (target < 0.0f && s_pressure > target)) {
             pump = true;
         }
     }
@@ -482,14 +483,22 @@ void on_mqtt_msg_process(char *topic, cJSON *root)
     (void)root;
 }
 
-void on_device_before_sleep(void)
+void on_device_safe_stop(void)
 {
     s_suck_hold = false;
     s_sine_mode = false;
     s_motor_cycle = 0;
     motor_property.value.int_value = 0;
     deflate_property.value.int_value = 0;
+    if (target_pressure_property.value.float_value < 0.0f) {
+        target_pressure_property.value.float_value = 0.0f;
+    }
     apply_motor_output(0);
     gpio_set_level(GPIO_PUM, 0);
     gpio_set_level(GPIO_YV, 0);
+}
+
+void on_device_before_sleep(void)
+{
+    on_device_safe_stop();
 }

@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdbool.h>
+#include <sys/lock.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
@@ -23,8 +24,9 @@ static const char *TAG = "OTA_UPDATE";
 static portMUX_TYPE s_ota_state_mux = portMUX_INITIALIZER_UNLOCKED;
 static bool s_ota_in_progress = false;
 static int s_ota_progress = 0;
+static _lock_t s_app_confirm_lock;
 
-static bool ota_try_begin(void) {
+bool ota_try_begin(void) {
     bool can_begin = false;
 
     portENTER_CRITICAL(&s_ota_state_mux);
@@ -57,11 +59,18 @@ static int ota_get_progress(void) {
     return progress;
 }
 
-static void ota_end(void) {
+void ota_release_lock(void) {
     portENTER_CRITICAL(&s_ota_state_mux);
     s_ota_in_progress = false;
     s_ota_progress = 0;
     portEXIT_CRITICAL(&s_ota_state_mux);
+}
+
+bool ota_is_in_progress(void) {
+    portENTER_CRITICAL(&s_ota_state_mux);
+    bool in_progress = s_ota_in_progress;
+    portEXIT_CRITICAL(&s_ota_state_mux);
+    return in_progress;
 }
 
 // Report status through every active business-message transport.
@@ -136,7 +145,7 @@ static void ota_task_entry(void *pvParameter) {
         snprintf(msg, sizeof(msg), "OTA begin failed: %s", esp_err_to_name(err));
         ESP_LOGE(TAG, "ESP HTTPS OTA Begin failed: %s (0x%x)", esp_err_to_name(err), err);
         report_ota_status("failed", 0, msg);
-        ota_end();
+        ota_release_lock();
         free(url);
         vTaskDelete(NULL);
         return;
@@ -150,7 +159,7 @@ static void ota_task_entry(void *pvParameter) {
         ESP_LOGE(TAG, "esp_https_ota_get_img_desc failed: %s", esp_err_to_name(err));
         esp_https_ota_abort(https_ota_handle);
         report_ota_status("failed", 0, msg);
-        ota_end();
+        ota_release_lock();
         free(url);
         vTaskDelete(NULL);
         return;
@@ -191,7 +200,7 @@ static void ota_task_entry(void *pvParameter) {
                  esp_err_to_name(err), err, read_len, total_len, last_progress_value);
         esp_https_ota_abort(https_ota_handle);
         report_ota_status("failed", last_progress_value, msg);
-        ota_end();
+        ota_release_lock();
         free(url);
         vTaskDelete(NULL);
         return;
@@ -203,7 +212,6 @@ static void ota_task_entry(void *pvParameter) {
         ota_set_progress(100);
         report_ota_status("success", 100, "Rebooting");
         vTaskDelay(1000 / portTICK_PERIOD_MS);
-        ota_end();
         esp_restart();
     } else {
         char msg[80];
@@ -211,7 +219,7 @@ static void ota_task_entry(void *pvParameter) {
         ESP_LOGE(TAG, "OTA finish failed: %s (0x%x), read=%d/%d, progress=%d%%",
                  esp_err_to_name(finish_err), finish_err, read_len, total_len, last_progress_value);
         report_ota_status("failed", last_progress_value, msg);
-        ota_end();
+        ota_release_lock();
     }
     
     free(url);
@@ -238,31 +246,33 @@ void ota_perform_update(const char *url) {
             ESP_LOGE(TAG, "Failed to create OTA task");
             report_ota_status("failed", 0, "Failed to create OTA task");
             free(url_copy);
-            ota_end();
+            ota_release_lock();
         }
     } else {
         ESP_LOGE(TAG, "Failed to allocate memory for URL");
         report_ota_status("failed", 0, "Failed to allocate URL");
-        ota_end();
+        ota_release_lock();
     }
 }
 
-void ota_mark_app_valid(void) {
+esp_err_t ota_mark_app_valid(void) {
+    // First-ready and the BLE boot timer can confirm the same image.
+    _lock_acquire(&s_app_confirm_lock);
     const esp_partition_t *running = esp_ota_get_running_partition();
     esp_ota_img_states_t ota_state;
-    if (esp_ota_get_state_partition(running, &ota_state) == ESP_OK) {
-        if (ota_state == ESP_OTA_IMG_PENDING_VERIFY) {
-            ESP_LOGI(TAG, "Current running partition is pending verification. Marking as valid.");
-            esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
-            if (err == ESP_OK) {
-                ESP_LOGI(TAG, "App marked as valid, rollback cancelled.");
-            } else {
-                ESP_LOGE(TAG, "Failed to mark app as valid: %s", esp_err_to_name(err));
-            }
+    esp_err_t err = esp_ota_get_state_partition(running, &ota_state);
+    if (err == ESP_ERR_NOT_FOUND || err == ESP_ERR_NOT_SUPPORTED) {
+        err = ESP_OK; // No OTA state to confirm (e.g. a factory image).
+    } else if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to get running partition state: %s", esp_err_to_name(err));
+    } else if (ota_state == ESP_OTA_IMG_PENDING_VERIFY) {
+        err = esp_ota_mark_app_valid_cancel_rollback();
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to mark app as valid: %s", esp_err_to_name(err));
         } else {
-            ESP_LOGI(TAG, "Current partition state: %d, no need to verify.", ota_state);
+            ESP_LOGI(TAG, "App marked as valid, rollback cancelled.");
         }
-    } else {
-        ESP_LOGW(TAG, "Failed to get state of running partition.");
     }
+    _lock_release(&s_app_confirm_lock);
+    return err;
 }
