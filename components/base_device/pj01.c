@@ -42,6 +42,7 @@ static const char *TAG = "pj01";
 
 // 设备属性定义
 device_property_t power_property;
+static int s_applied_power = 0;
 extern device_property_t device_type_property;
 extern device_property_t sleep_time_property;
 // 注意：PJ01设备没有电池，所以不包含battery_property
@@ -85,6 +86,7 @@ void on_set_property(char *property_name, cJSON *property_value, int msg_id)
     {
         int power = property_value->valueint;
         if (power >= 0 && power <= 255) {
+            s_applied_power = power;
             power_property.value.int_value = power;
             int actual_duty;
             if (power < 1) {
@@ -97,7 +99,8 @@ void on_set_property(char *property_name, cJSON *property_value, int msg_id)
             update_pwm_duty(actual_duty);
             ESP_LOGI(TAG, "power set to: %d (duty: %d)", power, actual_duty);
         } else {
-            ESP_LOGE(TAG, "Invalid power value: %d (should be 0-255)", power);
+            power_property.value.int_value = s_applied_power;
+            ESP_LOGE(TAG, "Invalid power value: %d (should be 0-255), restored %d", power, s_applied_power);
         }
     }
 }
@@ -189,6 +192,14 @@ void init_property()
 }
 
 
+
+void on_device_safe_stop(void)
+{
+    s_applied_power = 0;
+    power_property.value.int_value = 0;
+    // PJ01 PWM is active-low: duty 1023 turns output fully off.
+    update_pwm_duty(1023);
+}
 
 void on_device_before_sleep(void)
 {

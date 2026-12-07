@@ -158,6 +158,44 @@ void app_release_ble_resources(const char *reason)
 
 static void example_event_callback(esp_blufi_cb_event_t event, esp_blufi_cb_param_t *param);
 
+static void app_blufi_event_callback(esp_blufi_cb_event_t event, esp_blufi_cb_param_t *param)
+{
+    switch (event) {
+    case ESP_BLUFI_EVENT_SET_WIFI_OPMODE:
+    case ESP_BLUFI_EVENT_REQ_CONNECT_TO_AP:
+    case ESP_BLUFI_EVENT_REQ_DISCONNECT_FROM_AP:
+    case ESP_BLUFI_EVENT_GET_WIFI_STATUS:
+    case ESP_BLUFI_EVENT_RECV_STA_BSSID:
+    case ESP_BLUFI_EVENT_RECV_STA_SSID:
+    case ESP_BLUFI_EVENT_RECV_STA_PASSWD:
+    case ESP_BLUFI_EVENT_RECV_SOFTAP_SSID:
+    case ESP_BLUFI_EVENT_RECV_SOFTAP_PASSWD:
+    case ESP_BLUFI_EVENT_RECV_SOFTAP_MAX_CONN_NUM:
+    case ESP_BLUFI_EVENT_RECV_SOFTAP_AUTH_MODE:
+    case ESP_BLUFI_EVENT_RECV_SOFTAP_CHANNEL:
+    case ESP_BLUFI_EVENT_GET_WIFI_LIST:
+        if (!device_ble_try_lock_wifi()) {
+            esp_blufi_send_error_info(event == ESP_BLUFI_EVENT_GET_WIFI_LIST ?
+                                     ESP_BLUFI_WIFI_SCAN_FAIL : ESP_BLUFI_MSG_STATE_ERROR);
+            return;
+        }
+        if (event != ESP_BLUFI_EVENT_GET_WIFI_STATUS &&
+            (ota_is_in_progress() || device_is_ota_output_locked())) {
+            device_ble_unlock_wifi();
+            BLUFI_INFO("Reject BluFi Wi-Fi operation (%d) while OTA is active\n", (int)event);
+            esp_blufi_send_error_info(event == ESP_BLUFI_EVENT_GET_WIFI_LIST ?
+                                     ESP_BLUFI_WIFI_SCAN_FAIL : ESP_BLUFI_MSG_STATE_ERROR);
+            return;
+        }
+        example_event_callback(event, param);
+        device_ble_unlock_wifi();
+        break;
+    default:
+        example_event_callback(event, param);
+        break;
+    }
+}
+
 #define WIFI_LIST_NUM 10
 
 static wifi_config_t sta_config;
@@ -182,6 +220,7 @@ static uint8_t gl_sta_ssid[32];
 static int gl_sta_ssid_len;
 static wifi_sta_list_t gl_sta_list;
 static bool gl_sta_is_connecting = false;
+static bool gl_sta_manual_disconnect = false;
 static esp_blufi_extra_info_t gl_sta_conn_info;
 
 static uint8_t macAddr[6];
@@ -223,7 +262,9 @@ static void example_record_wifi_conn_info(int rssi, uint8_t reason)
 static void example_wifi_connect(void)
 {
     example_wifi_retry = 0;
-    gl_sta_is_connecting = (esp_wifi_connect() == ESP_OK);
+    gl_sta_manual_disconnect = false;
+    esp_err_t err = esp_wifi_connect();
+    gl_sta_is_connecting = (err == ESP_OK || err == ESP_ERR_WIFI_CONN);
     example_record_wifi_conn_info(EXAMPLE_INVALID_RSSI, EXAMPLE_INVALID_REASON);
 }
 
@@ -233,7 +274,8 @@ static bool example_wifi_reconnect(void)
     if (gl_sta_is_connecting && example_wifi_retry++ < EXAMPLE_WIFI_CONNECTION_MAXIMUM_RETRY)
     {
         BLUFI_INFO("BLUFI WiFi starts reconnection\n");
-        gl_sta_is_connecting = (esp_wifi_connect() == ESP_OK);
+        esp_err_t err = esp_wifi_connect();
+        gl_sta_is_connecting = (err == ESP_OK || err == ESP_ERR_WIFI_CONN);
         example_record_wifi_conn_info(EXAMPLE_INVALID_RSSI, EXAMPLE_INVALID_REASON);
         ret = true;
     }
@@ -259,6 +301,11 @@ static void default_wifi_attempt_task(void *arg)
             return;
         }
 
+        // If OTA is active, never disturb Wi-Fi config or connection state
+        if (ota_is_in_progress() || device_is_ota_output_locked()) {
+            continue;
+        }
+
         // If already connected and/or got IP, skip
         if (gl_sta_connected || (bits & CONNECTED_BIT)) {
             BLUFI_INFO("WiFi already connected or got IP; skip default WiFi attempt\n");
@@ -272,11 +319,16 @@ static void default_wifi_attempt_task(void *arg)
             continue;
         }
 
+        if (!device_ble_try_lock_wifi()) {
+            vTaskDelete(NULL);
+            return;
+        }
         // If a non-default user configuration already exists, skip
         wifi_config_t cur;
         memset(&cur, 0, sizeof(cur));
         if (esp_wifi_get_config(WIFI_IF_STA, &cur) == ESP_OK && cur.sta.ssid[0] != '\0') {
             if (strcmp((char *)cur.sta.ssid, "easysmart") != 0 || strcmp((char *)cur.sta.password, "11111111") != 0) {
+                device_ble_unlock_wifi();
                 BLUFI_INFO("User WiFi config exists; skip default WiFi attempt\n");
                 vTaskDelete(NULL);
                 return;
@@ -289,10 +341,17 @@ static void default_wifi_attempt_task(void *arg)
         strncpy((char *)cfg.sta.ssid, "easysmart", sizeof(cfg.sta.ssid) - 1);
         strncpy((char *)cfg.sta.password, "11111111", sizeof(cfg.sta.password) - 1);
         // Ensure default config is NOT persisted
-        ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
+        esp_err_t err = esp_wifi_set_storage(WIFI_STORAGE_RAM);
+        if (err != ESP_OK) {
+            device_ble_unlock_wifi();
+            ESP_LOGW(TAG, "Skip default WiFi attempt: %s", esp_err_to_name(err));
+            vTaskDelete(NULL);
+            return;
+        }
         esp_wifi_set_config(WIFI_IF_STA, &cfg);
         BLUFI_INFO("No WiFi after 8s, trying default SSID easysmart\n");
         example_wifi_connect();
+        device_ble_unlock_wifi();
     }
 }
 
@@ -404,6 +463,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
         }
         gl_sta_connected = true;
         gl_sta_is_connecting = false;
+        gl_sta_manual_disconnect = false;
         event = (wifi_event_sta_connected_t *)event_data;
         memcpy(gl_sta_bssid, event->bssid, 6);
         memcpy(gl_sta_ssid, event->ssid, event->ssid_len);
@@ -412,17 +472,8 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
         break;
     case WIFI_EVENT_STA_DISCONNECTED:
         BLUFI_INFO("BLUFI WIFI_EVENT_STA_DISCONNECTED\n");
-        /* Only handle reconnection during connecting */
-        if (g_device_mode == MODE_BLE)
-        {
-            gl_sta_is_connecting = false;
-        }
-        else if (gl_sta_connected == false && example_wifi_reconnect() == false)
-        {
-            gl_sta_is_connecting = false;
-            disconnected_event = (wifi_event_sta_disconnected_t *)event_data;
-            example_record_wifi_conn_info(disconnected_event->rssi, disconnected_event->reason);
-        }
+        disconnected_event = (wifi_event_sta_disconnected_t *)event_data;
+        bool was_connected = gl_sta_connected;
         /* This is a workaround as ESP32 WiFi libs don't currently
            auto-reassociate. */
         gl_sta_connected = false;
@@ -432,6 +483,37 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
         gl_sta_ssid_len = 0;
         xEventGroupClearBits(wifi_event_group, CONNECTED_BIT);
         mqtt_app_stop();
+
+        if (g_device_mode == MODE_BLE || gl_sta_manual_disconnect)
+        {
+            gl_sta_is_connecting = false;
+            gl_sta_manual_disconnect = false;
+        }
+        else if (was_connected)
+        {
+            if (disconnected_event &&
+                disconnected_event->reason == WIFI_REASON_ASSOC_LEAVE &&
+                gl_sta_is_connecting)
+            {
+                // Switching AP via BluFi REQ_CONNECT_TO_AP already started a new connection.
+                BLUFI_INFO("STA disconnected for AP switch while reconnect is active\n");
+            }
+            else
+            {
+                // Previously associated STA dropped unexpectedly; initiate bounded reconnection.
+                BLUFI_INFO("STA dropped after association (reason=%u), reconnecting\n",
+                           disconnected_event ? (unsigned)disconnected_event->reason : 0U);
+                example_wifi_connect();
+            }
+        }
+        else if (example_wifi_reconnect() == false)
+        {
+            gl_sta_is_connecting = false;
+            if (disconnected_event)
+            {
+                example_record_wifi_conn_info(disconnected_event->rssi, disconnected_event->reason);
+            }
+        }
         break;
     case WIFI_EVENT_AP_START:
         BLUFI_INFO("BLUFI WIFI_EVENT_AP_START\n");
@@ -562,7 +644,7 @@ static void initialise_wifi(void)
 }
 
 static esp_blufi_callbacks_t example_callbacks = {
-    .event_cb = example_event_callback,
+    .event_cb = app_blufi_event_callback,
     .negotiate_data_handler = blufi_dh_negotiate_data_handler,
     .encrypt_func = blufi_aes_encrypt,
     .decrypt_func = blufi_aes_decrypt,
@@ -595,10 +677,20 @@ static void example_event_callback(esp_blufi_cb_event_t event, esp_blufi_cb_para
         esp_blufi_adv_start();
         break;
     case ESP_BLUFI_EVENT_SET_WIFI_OPMODE:
+        if (ota_is_in_progress() || device_is_ota_output_locked()) {
+            BLUFI_INFO("Reject BLUFI set Wi-Fi opmode while OTA is active\n");
+            esp_blufi_send_error_info(ESP_BLUFI_MSG_STATE_ERROR);
+            break;
+        }
         BLUFI_INFO("BLUFI Set WIFI opmode %d\n", param->wifi_mode.op_mode);
         ESP_ERROR_CHECK(esp_wifi_set_mode(param->wifi_mode.op_mode));
         break;
     case ESP_BLUFI_EVENT_REQ_CONNECT_TO_AP:
+        if (ota_is_in_progress() || device_is_ota_output_locked()) {
+            BLUFI_INFO("Reject BLUFI Wi-Fi connect while OTA is active\n");
+            esp_blufi_send_error_info(ESP_BLUFI_MSG_STATE_ERROR);
+            break;
+        }
         BLUFI_INFO("BLUFI requset wifi connect to AP\n");
         /* there is no wifi callback when the device has already connected to this wifi
         so disconnect wifi before connection.
@@ -607,7 +699,13 @@ static void example_event_callback(esp_blufi_cb_event_t event, esp_blufi_cb_para
         example_wifi_connect();
         break;
     case ESP_BLUFI_EVENT_REQ_DISCONNECT_FROM_AP:
+        if (ota_is_in_progress() || device_is_ota_output_locked()) {
+            BLUFI_INFO("Reject BLUFI Wi-Fi disconnect while OTA is active\n");
+            esp_blufi_send_error_info(ESP_BLUFI_MSG_STATE_ERROR);
+            break;
+        }
         BLUFI_INFO("BLUFI requset wifi disconnect from AP\n");
+        gl_sta_manual_disconnect = true;
         esp_wifi_disconnect();
         break;
     case ESP_BLUFI_EVENT_REPORT_ERROR:

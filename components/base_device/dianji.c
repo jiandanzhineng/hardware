@@ -40,6 +40,8 @@
 #include "dianji.h"
 #include "device_common.h"
 
+extern void device_ble_update_property(int index);
+
 
 static const char *TAG = "dianji";
 
@@ -151,9 +153,35 @@ void nvs_dianji_read(void);
 void nvs_dianji_set(void);
 
 
+static StaticSemaphore_t s_dianji_output_mutex_buf;
+static SemaphoreHandle_t s_dianji_output_mutex = NULL;
+
+static void dianji_stop_hardware_locked(void);
+
+static void dianji_ensure_mutex(void)
+{
+    if (!s_dianji_output_mutex) {
+        s_dianji_output_mutex = xSemaphoreCreateMutexStatic(&s_dianji_output_mutex_buf);
+    }
+}
+
+static void dianji_notify_ble_property(const device_property_t *prop)
+{
+    if (g_device_mode != MODE_BLE || !prop) {
+        return;
+    }
+    for (int k = 0; k < device_properties_num; k++) {
+        if (device_properties[k] == prop) {
+            device_ble_update_property(k);
+            return;
+        }
+    }
+}
+
 // 硬件初始化
 void on_device_init()
 {
+    dianji_ensure_mutex();
     init_gpio();
     init_pwm();
     init_adc();
@@ -204,6 +232,9 @@ void on_set_property(char *property_name, cJSON *property_value, int msg_id)
 
 void on_action(cJSON *root)
 {
+    if (device_is_ota_output_locked()) {
+        return;
+    }
     cJSON *method_item = cJSON_GetObjectItem(root, "method");
     if (!cJSON_IsString(method_item)) {
         return;
@@ -220,10 +251,21 @@ void on_action(cJSON *root)
 
         int time = time_item->valueint;
         int voltage = voltage_item->valueint;
-        voltage_property.value.int_value = voltage;
-        shock_property.value.int_value = 1;
+        dianji_ensure_mutex();
+        xSemaphoreTake(s_dianji_output_mutex, portMAX_DELAY);
+        if (!device_is_ota_output_locked()) {
+            if (time > 0) {
+                voltage_property.value.int_value = voltage;
+                shock_property.value.int_value = 1;
+                remain_time = time;
+            } else {
+                shock_property.value.int_value = 0;
+                remain_time = 0;
+                dianji_stop_hardware_locked();
+            }
+        }
+        xSemaphoreGive(s_dianji_output_mutex);
         ESP_LOGI(TAG, "dian time: %d, voltage: %d", time, voltage);
-        remain_time = time;
         // vTaskDelay(time / portTICK_PERIOD_MS);
         // shock_property.value.int_value = 0;
         // // control_ledc(LEDC_CHANNEL, (uint32_t)0);
@@ -234,20 +276,34 @@ void on_action(cJSON *root)
 void stop_shock_task(void *arg)
 {
     (void)arg;
+    dianji_ensure_mutex();
     while (1)
     {
         vTaskDelay(100 / portTICK_PERIOD_MS);
-        if (remain_time > 100)
-        {
+        bool notify_shock = false;
+
+        xSemaphoreTake(s_dianji_output_mutex, portMAX_DELAY);
+        if (device_is_ota_output_locked()) {
+            if (remain_time != 0 || shock_property.value.int_value != 0) {
+                remain_time = 0;
+                shock_property.value.int_value = 0;
+                dianji_stop_hardware_locked();
+                notify_shock = true;
+            }
+        } else if (remain_time > 100) {
             remain_time -= 100;
-        }
-        else if (remain_time > 0)
-        {
-            device_update_property_int("shock", 0);
+        } else if (remain_time > 0) {
             remain_time = 0;
+            shock_property.value.int_value = 0;
+            dianji_stop_hardware_locked();
+            notify_shock = true;
+        }
+        xSemaphoreGive(s_dianji_output_mutex);
+
+        if (notify_shock) {
+            dianji_notify_ble_property(&shock_property);
         }
     }
-    
 }
 
 
@@ -521,19 +577,22 @@ void get_bat_adc(void *arg)
 // pwm频率不断改变
 void pwm_output(void *arg)
 {
+    dianji_ensure_mutex();
     while (1)
     {
-        if(shock_property.value.int_value != 1){
+        xSemaphoreTake(s_dianji_output_mutex, portMAX_DELAY);
+        if (device_is_ota_output_locked() || shock_property.value.int_value != 1) {
             // 不充电，暂停PWM定时器并设置GPIO为0
-            if(pwm_running){
+            if (pwm_running || device_is_ota_output_locked()) {
+                ledc_stop(ledc_channel.speed_mode, ledc_channel.channel, 0);
                 ledc_timer_pause(ledc_channel.speed_mode, ledc_channel.timer_sel);
                 gpio_set_level(BOOST_PWM, 0);
                 pwm_f = 100;  // 保持最小频率
                 pwm_running = false;
             }
-        }else{
+        } else {
             // 重新开启PWM输出，恢复PWM定时器
-            if(!pwm_running){
+            if (!pwm_running) {
                 ledc_timer_resume(ledc_channel.speed_mode, ledc_channel.timer_sel);
                 ledc_set_duty(ledc_channel.speed_mode, ledc_channel.channel, ledc_channel.duty);
                 ledc_update_duty(ledc_channel.speed_mode, ledc_channel.channel);
@@ -541,18 +600,19 @@ void pwm_output(void *arg)
             }
             
             target_v = voltage_property.value.int_value;
-            if(target_v > voltage_property.max){
-                target_v = voltage_property.max;}
-            else if(target_v < voltage_property.min){
-                target_v = voltage_property.min;}
+            if (target_v > voltage_property.max) {
+                target_v = voltage_property.max;
+            } else if (target_v < voltage_property.min) {
+                target_v = voltage_property.min;
+            }
             float error = target_v - now_v;
             // 如果误差在死区范围内，则不做控制输出
             if (fabs(error) > pid.dead_zone)
             {
-                if (pwm_f >= 100 && pwm_f<=20000)
+                if (pwm_f >= 100 && pwm_f <= 20000)
                 {
                     int32_t pid_output = pwm_f + PID_Compute(&pid, target_v, now_v);
-                    if (pid_output >= 100 && pid_output<=20000)
+                    if (pid_output >= 100 && pid_output <= 20000)
                     {
                         pwm_f = pid_output;
                         ledc_set_freq(ledc_channel.speed_mode, ledc_channel.channel, pwm_f);
@@ -560,6 +620,7 @@ void pwm_output(void *arg)
                 }
             }
         }
+        xSemaphoreGive(s_dianji_output_mutex);
         vTaskDelay(pdMS_TO_TICKS(40));
     }
 }
@@ -579,31 +640,64 @@ typedef enum {
 // 放电状态变量
 static discharge_state_t discharge_state = DISCHARGE_IDLE;
 static bool discharge_active = false;
+static portMUX_TYPE s_dianji_mux = portMUX_INITIALIZER_UNLOCKED;
 
 // 创建定时器
 esp_timer_handle_t timer;
 // 定时器回调函数 - 状态机控制放电时序
 void timer_callback(void* arg)
 {
-    if (!discharge_active) {
-        esp_timer_stop(timer);
+    (void)arg;
+    portENTER_CRITICAL(&s_dianji_mux);
+    bool active = discharge_active && !device_is_ota_output_locked();
+    discharge_state_t state = discharge_state;
+    if (!active) {
+        discharge_active = false;
+        discharge_state = DISCHARGE_IDLE;
+    }
+    portEXIT_CRITICAL(&s_dianji_mux);
+
+    if (!active) {
+        gpio_set_level(O1, 0);
+        gpio_set_level(O2, 0);
+        if (timer) {
+            (void)esp_timer_stop(timer);
+        }
         return;
     }
 
-    switch (discharge_state) {
+    switch (state) {
         case DISCHARGE_FORWARD:
             // 正向放电150us完成，进入暂停状态
             gpio_set_level(O1, 0);
             gpio_set_level(O2, 0);
-            discharge_state = DISCHARGE_PAUSE;
-            esp_timer_start_once(timer, 150);  // 暂停150us
+            portENTER_CRITICAL(&s_dianji_mux);
+            if (discharge_active && !device_is_ota_output_locked()) {
+                discharge_state = DISCHARGE_PAUSE;
+                portEXIT_CRITICAL(&s_dianji_mux);
+                esp_timer_start_once(timer, 150);  // 暂停150us
+            } else {
+                discharge_active = false;
+                discharge_state = DISCHARGE_IDLE;
+                portEXIT_CRITICAL(&s_dianji_mux);
+            }
             break;
             
         case DISCHARGE_PAUSE:
             // 暂停150us完成，开始逆向放电
+            portENTER_CRITICAL(&s_dianji_mux);
+            if (!discharge_active || device_is_ota_output_locked()) {
+                discharge_active = false;
+                discharge_state = DISCHARGE_IDLE;
+                portEXIT_CRITICAL(&s_dianji_mux);
+                gpio_set_level(O1, 0);
+                gpio_set_level(O2, 0);
+                break;
+            }
+            discharge_state = DISCHARGE_REVERSE;
+            portEXIT_CRITICAL(&s_dianji_mux);
             gpio_set_level(O1, 1);
             gpio_set_level(O2, 0);
-            discharge_state = DISCHARGE_REVERSE;
             esp_timer_start_once(timer, 150);  // 逆向放电150us
             break;
             
@@ -611,14 +705,25 @@ void timer_callback(void* arg)
             // 逆向放电150us完成，关闭输出
             gpio_set_level(O1, 0);
             gpio_set_level(O2, 0);
+            portENTER_CRITICAL(&s_dianji_mux);
             discharge_state = DISCHARGE_COMPLETE;
             discharge_active = false;
-            esp_timer_stop(timer);
+            portEXIT_CRITICAL(&s_dianji_mux);
+            if (timer) {
+                (void)esp_timer_stop(timer);
+            }
             break;
             
         default:
+            gpio_set_level(O1, 0);
+            gpio_set_level(O2, 0);
+            portENTER_CRITICAL(&s_dianji_mux);
             discharge_active = false;
-            esp_timer_stop(timer);
+            discharge_state = DISCHARGE_IDLE;
+            portEXIT_CRITICAL(&s_dianji_mux);
+            if (timer) {
+                (void)esp_timer_stop(timer);
+            }
             break;
     }
 }
@@ -626,19 +731,36 @@ void timer_callback(void* arg)
 // 启动放电序列
 void start_discharge_sequence(void)
 {
-    if (discharge_active) {
+    dianji_ensure_mutex();
+    xSemaphoreTake(s_dianji_output_mutex, portMAX_DELAY);
+    if (!timer || device_is_ota_output_locked() || shock_property.value.int_value != 1) {
+        xSemaphoreGive(s_dianji_output_mutex);
+        return;
+    }
+    portENTER_CRITICAL(&s_dianji_mux);
+    if (discharge_active || device_is_ota_output_locked()) {
+        portEXIT_CRITICAL(&s_dianji_mux);
+        xSemaphoreGive(s_dianji_output_mutex);
         return;  // 如果已经在放电，不重复启动
     }
-    
     discharge_active = true;
     discharge_state = DISCHARGE_FORWARD;
+    portEXIT_CRITICAL(&s_dianji_mux);
     
     // 开始正向放电
     gpio_set_level(O1, 0);
     gpio_set_level(O2, 1);
     
     // 启动150us定时器
-    esp_timer_start_once(timer, 150);
+    if (esp_timer_start_once(timer, 150) != ESP_OK) {
+        gpio_set_level(O1, 0);
+        gpio_set_level(O2, 0);
+        portENTER_CRITICAL(&s_dianji_mux);
+        discharge_active = false;
+        discharge_state = DISCHARGE_IDLE;
+        portEXIT_CRITICAL(&s_dianji_mux);
+    }
+    xSemaphoreGive(s_dianji_output_mutex);
 }
 
 void init_timer()
@@ -660,7 +782,7 @@ void output(void *arg)
 {
     while (1)
     {
-        if (shock_property.value.int_value == 1)
+        if (!device_is_ota_output_locked() && shock_property.value.int_value == 1)
         {
             // 启动放电序列：正向150us → 暂停150us → 逆向150us
             start_discharge_sequence();
@@ -669,6 +791,39 @@ void output(void *arg)
         // 延时，不阻塞主进程
         vTaskDelay(pdMS_TO_TICKS(delay_property.value.int_value));
     }
+}
+
+static void dianji_stop_hardware_locked(void)
+{
+    portENTER_CRITICAL(&s_dianji_mux);
+    discharge_active = false;
+    discharge_state = DISCHARGE_IDLE;
+    portEXIT_CRITICAL(&s_dianji_mux);
+
+    if (timer) {
+        (void)esp_timer_stop(timer);
+    }
+    gpio_set_level(O1, 0);
+    gpio_set_level(O2, 0);
+
+    ledc_stop(ledc_channel.speed_mode, ledc_channel.channel, 0);
+    ledc_timer_pause(ledc_channel.speed_mode, ledc_channel.timer_sel);
+    gpio_set_level(BOOST_PWM, 0);
+    pwm_f = 100;
+    pwm_running = false;
+}
+
+void on_device_safe_stop(void)
+{
+    dianji_ensure_mutex();
+    xSemaphoreTake(s_dianji_output_mutex, portMAX_DELAY);
+    shock_property.value.int_value = 0;
+    voltage_property.value.int_value = 0;
+    target_v = 0;
+    remain_time = 0;
+    v_open_close_flag = 0;
+    dianji_stop_hardware_locked();
+    xSemaphoreGive(s_dianji_output_mutex);
 }
 
 // 日志打印

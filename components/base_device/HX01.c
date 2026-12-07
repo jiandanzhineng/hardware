@@ -17,6 +17,7 @@
 #include "esp_sleep.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/event_groups.h"
 #include "freertos/task.h"
 #include "hx01_dsp.h"
 #include "nvs.h"
@@ -82,6 +83,21 @@ static adc_continuous_handle_t s_adc_handle = NULL;
 static TaskHandle_t s_audio_task_handle = NULL;
 static TaskHandle_t s_report_task_handle = NULL;
 static volatile bool s_running = false;
+static StaticEventGroup_t s_hx01_eg_buf;
+static EventGroupHandle_t s_hx01_eg = NULL;
+static volatile esp_err_t s_audio_start_err = ESP_OK;
+
+#define HX01_BIT_AUDIO_READY   BIT0
+#define HX01_BIT_AUDIO_FAILED  BIT1
+#define HX01_BIT_AUDIO_EXITED  BIT2
+#define HX01_BIT_REPORT_EXITED BIT3
+
+static void hx01_ensure_eg(void)
+{
+    if (!s_hx01_eg) {
+        s_hx01_eg = xEventGroupCreateStatic(&s_hx01_eg_buf);
+    }
+}
 
 static portMUX_TYPE s_state_mux = portMUX_INITIALIZER_UNLOCKED;
 static int   s_shared_state = HX01_BREATH_NONE;
@@ -272,10 +288,21 @@ static void hx01_audio_task(void *arg)
     /* 先在启动 DMA 前测一次开机初始电量 */
     measure_battery_once();
 
-    if (audio_adc_start() != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to start audio ADC continuous");
+    esp_err_t adc_err = audio_adc_start();
+    if (adc_err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to start audio ADC continuous: %s", esp_err_to_name(adc_err));
+        s_audio_start_err = adc_err;
+        s_audio_task_handle = NULL;
+        if (s_hx01_eg) {
+            xEventGroupSetBits(s_hx01_eg, HX01_BIT_AUDIO_FAILED | HX01_BIT_AUDIO_EXITED);
+        }
         vTaskDelete(NULL);
         return;
+    }
+
+    s_audio_start_err = ESP_OK;
+    if (s_hx01_eg) {
+        xEventGroupSetBits(s_hx01_eg, HX01_BIT_AUDIO_READY);
     }
 
     ESP_LOGI(TAG, "hx01_audio_task started (16kHz MIC_ADC=IO4, noise=%.1f, sens=%d)",
@@ -357,6 +384,9 @@ static void hx01_audio_task(void *arg)
 
     audio_adc_stop();
     s_audio_task_handle = NULL;
+    if (s_hx01_eg) {
+        xEventGroupSetBits(s_hx01_eg, HX01_BIT_AUDIO_EXITED);
+    }
     vTaskDelete(NULL);
 }
 
@@ -499,6 +529,9 @@ static void hx01_report_task(void *arg)
     }
 
     s_report_task_handle = NULL;
+    if (s_hx01_eg) {
+        xEventGroupSetBits(s_hx01_eg, HX01_BIT_REPORT_EXITED);
+    }
     vTaskDelete(NULL);
 }
 
@@ -549,19 +582,69 @@ void on_device_init(void)
 
 esp_err_t on_device_first_ready(void)
 {
+    hx01_ensure_eg();
+
+    // Ensure no leftover tasks from an aborted attempt are still running before starting.
+    if (s_audio_task_handle != NULL || s_report_task_handle != NULL) {
+        s_running = false;
+        EventBits_t wait_mask = 0;
+        if (s_audio_task_handle != NULL) {
+            wait_mask |= HX01_BIT_AUDIO_EXITED;
+        }
+        if (s_report_task_handle != NULL) {
+            wait_mask |= HX01_BIT_REPORT_EXITED;
+        }
+        if (wait_mask != 0) {
+            (void)xEventGroupWaitBits(s_hx01_eg, wait_mask, pdFALSE, pdTRUE, pdMS_TO_TICKS(2000));
+        }
+        if (s_audio_task_handle != NULL || s_report_task_handle != NULL) {
+            ESP_LOGE(TAG, "Previous HX01 tasks have not exited; refusing retry");
+            return ESP_ERR_INVALID_STATE;
+        }
+    }
+
+    xEventGroupClearBits(s_hx01_eg,
+                         HX01_BIT_AUDIO_READY | HX01_BIT_AUDIO_FAILED |
+                         HX01_BIT_AUDIO_EXITED | HX01_BIT_REPORT_EXITED);
+    s_audio_start_err = ESP_OK;
     s_running = true;
 
     BaseType_t r1 = xTaskCreate(hx01_audio_task, "hx01_audio_task", 6144, NULL, 12, &s_audio_task_handle);
     if (r1 != pdPASS) {
         ESP_LOGE(TAG, "Failed to create hx01_audio_task");
         s_running = false;
+        s_audio_task_handle = NULL;
         return ESP_ERR_NO_MEM;
+    }
+
+    // Wait for audio task to confirm continuous ADC startup before proceeding.
+    EventBits_t start_bits = xEventGroupWaitBits(
+        s_hx01_eg,
+        HX01_BIT_AUDIO_READY | HX01_BIT_AUDIO_FAILED,
+        pdFALSE,
+        pdFALSE,
+        pdMS_TO_TICKS(3000));
+    if ((start_bits & HX01_BIT_AUDIO_READY) == 0) {
+        s_running = false;
+        (void)xEventGroupWaitBits(s_hx01_eg, HX01_BIT_AUDIO_EXITED, pdFALSE, pdTRUE, pdMS_TO_TICKS(2000));
+        esp_err_t ret_err = (start_bits & HX01_BIT_AUDIO_FAILED) ? s_audio_start_err : ESP_ERR_TIMEOUT;
+        if (ret_err == ESP_OK) {
+            ret_err = ESP_FAIL;
+        }
+        ESP_LOGE(TAG, "hx01_audio_task startup failed: %s", esp_err_to_name(ret_err));
+        return ret_err;
     }
 
     BaseType_t r2 = xTaskCreate(hx01_report_task, "hx01_report_task", 4096, NULL, 10, &s_report_task_handle);
     if (r2 != pdPASS) {
         ESP_LOGE(TAG, "Failed to create hx01_report_task");
         s_running = false;
+        s_report_task_handle = NULL;
+        EventBits_t exit_bits = xEventGroupWaitBits(
+            s_hx01_eg, HX01_BIT_AUDIO_EXITED, pdFALSE, pdTRUE, pdMS_TO_TICKS(2000));
+        if ((exit_bits & HX01_BIT_AUDIO_EXITED) == 0) {
+            ESP_LOGE(TAG, "Timed out waiting for hx01_audio_task to exit after report task creation failed");
+        }
         return ESP_ERR_NO_MEM;
     }
 

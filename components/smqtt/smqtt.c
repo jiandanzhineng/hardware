@@ -1,6 +1,10 @@
 #include "smqtt.h"
 #include "device_common.h"
+#include "esp_netif.h"
 #include "esp_system.h"
+#include "freertos/event_groups.h"
+#include "lwip/dns.h"
+#include "lwip/ip_addr.h"
 #include <inttypes.h>
 #include <sys/lock.h>
 
@@ -9,14 +13,19 @@ esp_mqtt_client_handle_t smqtt_client = NULL;
 char publish_topic[32];
 char recv_topic[32];
 
-#define SMQTT_RETRY_INTERVAL_MS    3000
-#define SMQTT_RX_QUEUE_LEN         24
-#define SMQTT_TASK_STACK_SIZE      6144
-#define SMQTT_START_TASK_PRIORITY  4
-#define SMQTT_MQTT_TASK_PRIORITY   5
-#define SMQTT_STOP_RETRY_MAX       20
-#define SMQTT_STOP_RETRY_DELAY_MS  10
-#define SMQTT_POST_STOP_GRACE_MS   20
+#define SMQTT_RETRY_INTERVAL_MS        3000
+#define SMQTT_RX_QUEUE_LEN             24
+#define SMQTT_TASK_STACK_SIZE          6144
+#define SMQTT_START_TASK_PRIORITY      4
+#define SMQTT_MQTT_TASK_PRIORITY       5
+#define SMQTT_EXIT_TASK_PRIORITY       6
+#define SMQTT_STOP_RETRY_MAX           150
+#define SMQTT_STOP_RETRY_DELAY_MS      10
+#define SMQTT_DNS_TIMEOUT_MS           1500
+#define SMQTT_NETWORK_TIMEOUT_MS       1200
+#define SMQTT_RECONNECT_WAIT_MS        200
+#define SMQTT_FIRST_READY_RETRY_MS     3000
+#define SMQTT_STATE_WORKER_STOPPED_BIT BIT0
 
 typedef enum {
     SMQTT_RX_WAKE = 0,
@@ -52,6 +61,10 @@ static uint8_t s_smqtt_rx_queue_storage[SMQTT_RX_QUEUE_LEN * sizeof(smqtt_rx_ite
 static QueueHandle_t s_smqtt_rx_queue = NULL;
 static StaticSemaphore_t s_smqtt_pub_done_sem_buf;
 static SemaphoreHandle_t s_smqtt_pub_done_sem = NULL;
+static StaticEventGroup_t s_smqtt_state_eg_buf;
+static EventGroupHandle_t s_smqtt_state_eg = NULL;
+static bool s_smqtt_stop_waiting;
+static bool s_smqtt_restart_requested = false;
 static TaskHandle_t smqtt_start_task_handle = NULL;
 static bool smqtt_running = false;
 static uint32_t smqtt_generation = 0;
@@ -59,9 +72,14 @@ static uint32_t smqtt_client_generation = 0;
 static uint32_t smqtt_last_started_gen = 0;
 static bool smqtt_connected_action_pending = false;
 static uint32_t smqtt_connected_action_gen = 0;
+static TickType_t s_first_ready_next_try_tick = 0;
 static int smqtt_client_active_pubs = 0;
 static volatile bool smqtt_connecting = false;
 volatile bool smqtt_connected = false;
+static uint32_t s_dns_req_seq = 0;
+static bool s_dns_req_done = false;
+static bool s_dns_req_ok = false;
+static ip_addr_t s_dns_req_addr;
 
 // Forward declaration for periodic task
 static void smqtt_start_client_on_current_broker_task(void *arg);
@@ -84,6 +102,10 @@ static void smqtt_ensure_primitives_locked(void)
     }
     if (s_smqtt_pub_done_sem == NULL) {
         s_smqtt_pub_done_sem = xSemaphoreCreateBinaryStatic(&s_smqtt_pub_done_sem_buf);
+    }
+    if (s_smqtt_state_eg == NULL) {
+        s_smqtt_state_eg = xEventGroupCreateStatic(&s_smqtt_state_eg_buf);
+        xEventGroupSetBits(s_smqtt_state_eg, SMQTT_STATE_WORKER_STOPPED_BIT);
     }
 }
 
@@ -156,24 +178,34 @@ static void smqtt_destroy_client_after_pubs(esp_mqtt_client_handle_t client, uin
     smqtt_wait_active_pubs_done();
 
     // ESP-IDF 5.2.3 esp_mqtt_task sets client->run = true at task entry, so
-    // esp_mqtt_client_stop() can return ESP_FAIL if called before esp_mqtt_task runs.
+    // esp_mqtt_client_stop() can return ESP_FAIL if called before esp_mqtt_task runs
+    // or if sending DISCONNECT fails after Wi-Fi was already stopped.
     esp_err_t stop_err = esp_mqtt_client_stop(client);
+    bool disconnect_sent = false;
     for (int retry = 0; stop_err != ESP_OK && retry < SMQTT_STOP_RETRY_MAX; retry++) {
         _lock_acquire(&s_smqtt_lock);
         bool task_entered = (smqtt_last_started_gen == client_gen);
         _lock_release(&s_smqtt_lock);
 
+        if (task_entered && !disconnect_sent) {
+            (void)esp_mqtt_client_disconnect(client);
+            disconnect_sent = true;
+        }
+
         vTaskDelay(pdMS_TO_TICKS(SMQTT_STOP_RETRY_DELAY_MS));
         stop_err = esp_mqtt_client_stop(client);
-        if (stop_err == ESP_OK || task_entered) {
+        if (stop_err == ESP_OK) {
             break;
         }
     }
 
-    // ESP-IDF 5.2.3 esp_mqtt_task sets STOPPED_BIT before updating client->state
-    // and calling vTaskDelete(NULL). Combined with SMQTT_START_TASK_PRIORITY <
-    // SMQTT_MQTT_TASK_PRIORITY, this grace delay ensures esp_mqtt_task has fully exited.
-    vTaskDelay(pdMS_TO_TICKS(SMQTT_POST_STOP_GRACE_MS));
+    if (stop_err != ESP_OK) {
+        ESP_LOGW(TAG, "esp_mqtt_client_stop did not confirm STOPPED_BIT (%s); yielding before destroy",
+                 esp_err_to_name(stop_err));
+        vTaskDelay(pdMS_TO_TICKS(SMQTT_STOP_RETRY_DELAY_MS));
+    }
+    // When esp_mqtt_client_stop() returns ESP_OK, STOPPED_BIT was already signalled by
+    // esp_mqtt_task (prio 5 > smqtt_start_task prio 4), so esp_mqtt_task ran straight to vTaskDelete(NULL).
     esp_mqtt_client_destroy(client);
 }
 
@@ -181,12 +213,17 @@ static void smqtt_run_pending_connected_action(void)
 {
     bool has_action = false;
     uint32_t action_gen = 0;
+    TickType_t now = xTaskGetTickCount();
 
     _lock_acquire(&s_smqtt_lock);
     if (smqtt_connected_action_pending) {
-        smqtt_connected_action_pending = false;
-        if (smqtt_running && g_device_mode != MODE_BLE &&
-            smqtt_connected && smqtt_connected_action_gen == smqtt_generation) {
+        if (!smqtt_running || g_device_mode == MODE_BLE ||
+            !smqtt_connected || smqtt_connected_action_gen != smqtt_generation) {
+            smqtt_connected_action_pending = false;
+            s_first_ready_next_try_tick = 0;
+        } else if (s_first_ready_next_try_tick == 0 ||
+                   (int32_t)(now - s_first_ready_next_try_tick) >= 0) {
+            smqtt_connected_action_pending = false;
             has_action = true;
             action_gen = smqtt_connected_action_gen;
         }
@@ -201,6 +238,7 @@ static void smqtt_run_pending_connected_action(void)
     if (ready_err == ESP_OK) {
         bool can_release_ble = false;
         _lock_acquire(&s_smqtt_lock);
+        s_first_ready_next_try_tick = 0;
         can_release_ble = (smqtt_running &&
                            smqtt_connected &&
                            smqtt_generation == action_gen &&
@@ -210,7 +248,15 @@ static void smqtt_run_pending_connected_action(void)
             app_release_ble_resources("mqtt connected");
         }
     } else {
-        ESP_LOGE(TAG, "Device first-ready failed: %s", esp_err_to_name(ready_err));
+        ESP_LOGE(TAG, "Device first-ready failed: %s (will retry in %dms)",
+                 esp_err_to_name(ready_err), SMQTT_FIRST_READY_RETRY_MS);
+        _lock_acquire(&s_smqtt_lock);
+        if (smqtt_running && smqtt_connected &&
+            smqtt_generation == action_gen && g_device_mode != MODE_BLE) {
+            smqtt_connected_action_pending = true;
+            s_first_ready_next_try_tick = xTaskGetTickCount() + pdMS_TO_TICKS(SMQTT_FIRST_READY_RETRY_MS);
+        }
+        _lock_release(&s_smqtt_lock);
     }
 }
 
@@ -315,6 +361,7 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
             smqtt_connected = true;
             smqtt_connected_action_pending = true;
             smqtt_connected_action_gen = event_gen;
+            s_first_ready_next_try_tick = 0;
             strlcpy(local_recv_topic, recv_topic, sizeof(local_recv_topic));
             smqtt_wake_worker_locked();
         }
@@ -419,6 +466,185 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
     }
 }
 
+typedef struct {
+    const char *host;
+    uint32_t seq;
+    err_t lwip_err;
+    ip_addr_t addr;
+} smqtt_dns_start_ctx_t;
+
+static void smqtt_dns_found_cb(const char *name, const ip_addr_t *ipaddr, void *arg)
+{
+    (void)name;
+    uint32_t seq = (uint32_t)(uintptr_t)arg;
+    _lock_acquire(&s_smqtt_lock);
+    if (seq == s_dns_req_seq) {
+        s_dns_req_done = true;
+        if (ipaddr != NULL) {
+            s_dns_req_addr = *ipaddr;
+            s_dns_req_ok = true;
+        } else {
+            s_dns_req_ok = false;
+        }
+        smqtt_wake_worker_locked();
+    }
+    _lock_release(&s_smqtt_lock);
+}
+
+static esp_err_t smqtt_dns_start_tcpip_cb(void *arg)
+{
+    smqtt_dns_start_ctx_t *ctx = (smqtt_dns_start_ctx_t *)arg;
+    ctx->lwip_err = dns_gethostbyname(ctx->host, &ctx->addr,
+                                      smqtt_dns_found_cb,
+                                      (void *)(uintptr_t)ctx->seq);
+    return ESP_OK;
+}
+
+static esp_err_t smqtt_format_ip_uri(const ip_addr_t *addr, const char *suffix,
+                                     char *out_uri, size_t out_size)
+{
+    char ip_buf[64] = {0};
+    if (!addr || ipaddr_ntoa_r(addr, ip_buf, sizeof(ip_buf)) == NULL) {
+        return ESP_FAIL;
+    }
+    int n;
+#if LWIP_IPV6
+    if (IP_IS_V6(addr)) {
+        n = snprintf(out_uri, out_size, "mqtt://[%s]%s", ip_buf, suffix ? suffix : "");
+    } else
+#endif
+    {
+        n = snprintf(out_uri, out_size, "mqtt://%s%s", ip_buf, suffix ? suffix : "");
+    }
+    if (n <= 0 || (size_t)n >= out_size) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+    return ESP_OK;
+}
+
+// Resolve hostname brokers asynchronously via lwIP DNS so mqtt_app_stop() /
+// smqtt_stop_and_wait() can interrupt resolution immediately without waiting for
+// synchronous getaddrinfo() retries inside esp_mqtt_task.
+static esp_err_t smqtt_resolve_broker_uri(const char *broker_uri, uint32_t gen,
+                                          char *resolved_uri, size_t resolved_size)
+{
+    static const char prefix[] = "mqtt://";
+    const size_t prefix_len = sizeof(prefix) - 1;
+    if (!broker_uri || !resolved_uri || resolved_size == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (strncmp(broker_uri, prefix, prefix_len) != 0) {
+        strlcpy(resolved_uri, broker_uri, resolved_size);
+        return ESP_OK;
+    }
+
+    const char *host_start = broker_uri + prefix_len;
+    const char *suffix = host_start;
+    while (*suffix != '\0' && *suffix != ':' && *suffix != '/') {
+        suffix++;
+    }
+    size_t host_len = (size_t)(suffix - host_start);
+    if (host_len == 0 || host_len >= 64) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    char host[64];
+    memcpy(host, host_start, host_len);
+    host[host_len] = '\0';
+
+    ip_addr_t direct_addr;
+    if (ipaddr_aton(host, &direct_addr)) {
+        strlcpy(resolved_uri, broker_uri, resolved_size);
+        return ESP_OK;
+    }
+
+    uint32_t seq = 0;
+    _lock_acquire(&s_smqtt_lock);
+    if (!smqtt_running || g_device_mode == MODE_BLE || smqtt_generation != gen) {
+        _lock_release(&s_smqtt_lock);
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (++s_dns_req_seq == 0) {
+        s_dns_req_seq = 1;
+    }
+    seq = s_dns_req_seq;
+    s_dns_req_done = false;
+    s_dns_req_ok = false;
+    _lock_release(&s_smqtt_lock);
+
+    smqtt_dns_start_ctx_t ctx = {
+        .host = host,
+        .seq = seq,
+        .lwip_err = ERR_VAL,
+    };
+    esp_err_t exec_err = esp_netif_tcpip_exec(smqtt_dns_start_tcpip_cb, &ctx);
+    if (exec_err != ESP_OK) {
+        ESP_LOGW(TAG, "DNS tcpip exec failed for %s: %s", host, esp_err_to_name(exec_err));
+        return exec_err;
+    }
+    if (ctx.lwip_err == ERR_OK) {
+        return smqtt_format_ip_uri(&ctx.addr, suffix, resolved_uri, resolved_size);
+    }
+    if (ctx.lwip_err != ERR_INPROGRESS) {
+        ESP_LOGW(TAG, "DNS start failed for %s (err=%d)", host, (int)ctx.lwip_err);
+        return ESP_FAIL;
+    }
+
+    TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(SMQTT_DNS_TIMEOUT_MS);
+    for (;;) {
+        bool stop_now = false;
+        bool dns_done = false;
+        bool dns_ok = false;
+        ip_addr_t resolved_addr;
+
+        _lock_acquire(&s_smqtt_lock);
+        stop_now = (!smqtt_running || g_device_mode == MODE_BLE || smqtt_generation != gen);
+        if (!stop_now && s_dns_req_seq == seq && s_dns_req_done) {
+            dns_done = true;
+            dns_ok = s_dns_req_ok;
+            resolved_addr = s_dns_req_addr;
+        }
+        if (stop_now && s_dns_req_seq == seq) {
+            s_dns_req_seq++;
+        }
+        _lock_release(&s_smqtt_lock);
+
+        if (stop_now) {
+            return ESP_ERR_INVALID_STATE;
+        }
+        if (dns_done) {
+            if (!dns_ok) {
+                ESP_LOGW(TAG, "DNS lookup failed for %s", host);
+                return ESP_ERR_NOT_FOUND;
+            }
+            return smqtt_format_ip_uri(&resolved_addr, suffix, resolved_uri, resolved_size);
+        }
+
+        TickType_t now = xTaskGetTickCount();
+        int32_t rem = (int32_t)(deadline - now);
+        if (rem <= 0) {
+            _lock_acquire(&s_smqtt_lock);
+            if (s_dns_req_seq == seq) {
+                s_dns_req_seq++;
+            }
+            _lock_release(&s_smqtt_lock);
+            ESP_LOGW(TAG, "DNS lookup timed out for %s after %dms", host, SMQTT_DNS_TIMEOUT_MS);
+            return ESP_ERR_TIMEOUT;
+        }
+
+        smqtt_rx_item_t item;
+        if (s_smqtt_rx_queue != NULL) {
+            if (xQueueReceive(s_smqtt_rx_queue, &item, (TickType_t)rem) == pdTRUE) {
+                if (item.type == SMQTT_RX_DATA) {
+                    smqtt_free_rx_item(&item);
+                }
+            }
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+    }
+}
+
 // Periodic lifecycle & RX worker task: runs until stopped
 static void smqtt_start_client_on_current_broker_task(void *arg)
 {
@@ -485,9 +711,15 @@ static void smqtt_start_client_on_current_broker_task(void *arg)
 
             if (client_to_destroy == NULL) {
                 smqtt_drain_rx_queue();
-                smqtt_start_task_handle = NULL;
-                _lock_release(&s_smqtt_lock);
                 ESP_LOGI(TAG, "smqtt_start_task stopped");
+                // Raise priority above callers (e.g. BLE OTA worker prio 5) so setting
+                // WORKER_STOPPED_BIT cannot preempt before vTaskDelete(NULL) finishes.
+                vTaskPrioritySet(NULL, SMQTT_EXIT_TASK_PRIORITY);
+                smqtt_running = false;
+                s_smqtt_restart_requested = false;
+                smqtt_start_task_handle = NULL;
+                xEventGroupSetBits(s_smqtt_state_eg, SMQTT_STATE_WORKER_STOPPED_BIT);
+                _lock_release(&s_smqtt_lock);
                 vTaskDelete(NULL);
                 return;
             }
@@ -499,21 +731,31 @@ static void smqtt_start_client_on_current_broker_task(void *arg)
             _lock_acquire(&s_smqtt_lock);
             if (!smqtt_running || g_device_mode == MODE_BLE) {
                 smqtt_drain_rx_queue();
-                smqtt_start_task_handle = NULL;
-                _lock_release(&s_smqtt_lock);
                 ESP_LOGI(TAG, "smqtt_start_task stopped");
+                vTaskPrioritySet(NULL, SMQTT_EXIT_TASK_PRIORITY);
+                smqtt_running = false;
+                s_smqtt_restart_requested = false;
+                smqtt_start_task_handle = NULL;
+                xEventGroupSetBits(s_smqtt_state_eg, SMQTT_STATE_WORKER_STOPPED_BIT);
+                _lock_release(&s_smqtt_lock);
                 vTaskDelete(NULL);
                 return;
             }
+            bool restart_now = s_smqtt_restart_requested;
+            s_smqtt_restart_requested = false;
             _lock_release(&s_smqtt_lock);
 
-            next_retry_tick = xTaskGetTickCount() + retry_interval;
+            next_retry_tick = restart_now ? xTaskGetTickCount() : (xTaskGetTickCount() + retry_interval);
             continue;
         }
 
-        // If woken early (e.g., connected action wake) while still running, honor retry interval.
+        // If woken early (e.g., connected action wake) while still running, honor retry interval,
+        // unless a restart was explicitly requested while the worker was active/stopping.
         now = xTaskGetTickCount();
-        if ((int32_t)(next_retry_tick - now) > 0) {
+        bool restart_now = s_smqtt_restart_requested;
+        if (restart_now) {
+            s_smqtt_restart_requested = false;
+        } else if ((int32_t)(next_retry_tick - now) > 0) {
             _lock_release(&s_smqtt_lock);
             continue;
         }
@@ -554,6 +796,18 @@ static void smqtt_start_client_on_current_broker_task(void *arg)
             continue;
         }
 
+        char resolved_uri[80] = {0};
+        esp_err_t dns_err = smqtt_resolve_broker_uri(broker_uri, gen, resolved_uri, sizeof(resolved_uri));
+        if (dns_err != ESP_OK) {
+            _lock_acquire(&s_smqtt_lock);
+            bool stop_now = (!smqtt_running || g_device_mode == MODE_BLE);
+            _lock_release(&s_smqtt_lock);
+            if (stop_now) {
+                next_retry_tick = xTaskGetTickCount();
+            }
+            continue;
+        }
+
         _lock_acquire(&s_smqtt_lock);
         bool stop_requested = (!smqtt_running || g_device_mode == MODE_BLE);
         bool gen_changed = (smqtt_generation != gen);
@@ -567,12 +821,15 @@ static void smqtt_start_client_on_current_broker_task(void *arg)
         }
 
         ESP_LOGW(TAG, "Switch MQTT broker from %d to %d", prev_index, next_index);
-        ESP_LOGI(TAG, "Start MQTT on broker[%d]: %s", next_index, broker_uri);
+        ESP_LOGI(TAG, "Start MQTT on broker[%d]: %s (resolved: %s)", next_index, broker_uri, resolved_uri);
 
         esp_mqtt_client_config_t mqtt_cfg = {
-            .broker.address.uri = broker_uri,
-            // Disable auto reconnect to allow manual fallback switching
+            .broker.address.uri = resolved_uri,
+            // Disable auto reconnect to allow manual fallback switching; keep wait/connect
+            // timeouts short so BLE OTA teardown never stalls waiting for MQTT to stop.
             .network.disable_auto_reconnect = true,
+            .network.reconnect_timeout_ms = SMQTT_RECONNECT_WAIT_MS,
+            .network.timeout_ms = SMQTT_NETWORK_TIMEOUT_MS,
             .task.priority = SMQTT_MQTT_TASK_PRIORITY,
         };
         esp_mqtt_client_handle_t new_client = esp_mqtt_client_init(&mqtt_cfg);
@@ -623,6 +880,22 @@ static void smqtt_start_client_on_current_broker_task(void *arg)
     }
 }
 
+static void smqtt_query_current_gateway_uri(char *out, size_t out_size)
+{
+    if (!out || out_size == 0) {
+        return;
+    }
+    out[0] = '\0';
+    esp_netif_t *sta_netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    if (!sta_netif) {
+        return;
+    }
+    esp_netif_ip_info_t ip_info = {0};
+    if (esp_netif_get_ip_info(sta_netif, &ip_info) == ESP_OK && ip_info.gw.addr != 0) {
+        snprintf(out, out_size, "mqtt://" IPSTR, IP2STR(&ip_info.gw));
+    }
+}
+
 void mqtt_app_start(void)
 {
     if (g_device_mode == MODE_BLE) {
@@ -653,10 +926,15 @@ void mqtt_app_start(void)
         }
     }
 
+    // Query existing STA gateway IP outside s_smqtt_lock in case STA never dropped
+    // and IP_EVENT_STA_GOT_IP will not re-fire.
+    char current_gw_uri[sizeof(mqtt_gateway_uri)] = {0};
+    smqtt_query_current_gateway_uri(current_gw_uri, sizeof(current_gw_uri));
+
     _lock_acquire(&s_smqtt_lock);
-    if (g_device_mode == MODE_BLE) {
+    if (g_device_mode == MODE_BLE || s_smqtt_stop_waiting) {
         _lock_release(&s_smqtt_lock);
-        ESP_LOGI(TAG, "Abort mqtt_app_start: switched to BLE mode");
+        ESP_LOGI(TAG, "Abort mqtt_app_start: BLE mode or synchronous stop");
         return;
     }
 
@@ -666,15 +944,23 @@ void mqtt_app_start(void)
     smqtt_connecting = false;
     smqtt_connected = false;
     smqtt_connected_action_pending = false;
-    // Start with only easysmart.local until we get GOT_IP
-    mqtt_gateway_uri[0] = '\0';
-    mqtt_broker_count = 1;
+    s_first_ready_next_try_tick = 0;
+    if (current_gw_uri[0] != '\0') {
+        strlcpy(mqtt_gateway_uri, current_gw_uri, sizeof(mqtt_gateway_uri));
+        mqtt_broker_count = 2;
+    } else {
+        // Start with only easysmart.local until we get GOT_IP
+        mqtt_gateway_uri[0] = '\0';
+        mqtt_broker_count = 1;
+    }
     mqtt_broker_index = 0;
     // init topic
     snprintf(publish_topic, sizeof(publish_topic), "/dpub/%s", macStr);
     snprintf(recv_topic, sizeof(recv_topic), "/drecv/%s", macStr);
 
     if (smqtt_start_task_handle == NULL) {
+        s_smqtt_restart_requested = false;
+        xEventGroupClearBits(s_smqtt_state_eg, SMQTT_STATE_WORKER_STOPPED_BIT);
         BaseType_t ret = xTaskCreate(
             smqtt_start_client_on_current_broker_task,
             "smqtt_start_task",
@@ -685,25 +971,74 @@ void mqtt_app_start(void)
         if (ret != pdPASS) {
             smqtt_running = false;
             smqtt_start_task_handle = NULL;
+            xEventGroupSetBits(s_smqtt_state_eg, SMQTT_STATE_WORKER_STOPPED_BIT);
             ESP_LOGE(TAG, "Failed to create smqtt_start_task");
         }
+    } else {
+        // Existing worker is still alive (e.g., finishing a previous stop after BUSY timeout).
+        // Record a pending restart and wake it so it immediately reconnects once cleanup finishes.
+        s_smqtt_restart_requested = true;
+        smqtt_wake_worker_locked();
     }
     _lock_release(&s_smqtt_lock);
+}
+
+// Caller holds s_smqtt_lock.
+static void smqtt_request_stop_locked(void)
+{
+    smqtt_running = false;
+    s_smqtt_restart_requested = false;
+    smqtt_generation++;
+    s_dns_req_seq++;
+    smqtt_connecting = false;
+    smqtt_connected = false;
+    smqtt_connected_action_pending = false;
+    s_first_ready_next_try_tick = 0;
+    mqtt_gateway_uri[0] = '\0';
+    mqtt_broker_count = 1;
+    mqtt_broker_index = 0;
+    smqtt_wake_worker_locked();
 }
 
 void mqtt_app_stop(void)
 {
     ESP_LOGI(TAG, "mqtt_app_stop");
+    _lock_acquire(&s_smqtt_lock);
+    smqtt_request_stop_locked();
+    _lock_release(&s_smqtt_lock);
+}
+
+esp_err_t smqtt_stop_and_wait(uint32_t timeout_ms)
+{
+    _lock_acquire(&s_smqtt_lock);
+    TaskHandle_t worker = smqtt_start_task_handle;
+    if (s_smqtt_stop_waiting || (worker && worker == xTaskGetCurrentTaskHandle())) {
+        _lock_release(&s_smqtt_lock);
+        return ESP_ERR_INVALID_STATE;
+    }
+    smqtt_ensure_primitives_locked();
+    s_smqtt_stop_waiting = true;
+    smqtt_request_stop_locked();
+    _lock_release(&s_smqtt_lock);
+
+    if (worker != NULL) {
+        (void)xEventGroupWaitBits(
+            s_smqtt_state_eg,
+            SMQTT_STATE_WORKER_STOPPED_BIT,
+            pdFALSE,
+            pdTRUE,
+            pdMS_TO_TICKS(timeout_ms));
+    }
 
     _lock_acquire(&s_smqtt_lock);
-    smqtt_running = false;
-    smqtt_generation++;
-    smqtt_connecting = false;
-    smqtt_connected = false;
-    smqtt_connected_action_pending = false;
-    mqtt_gateway_uri[0] = '\0';
-    mqtt_broker_count = 1;
-    mqtt_broker_index = 0;
-    smqtt_wake_worker_locked();
+    bool stopped = (smqtt_start_task_handle == NULL) &&
+                   ((xEventGroupGetBits(s_smqtt_state_eg) & SMQTT_STATE_WORKER_STOPPED_BIT) != 0);
+    s_smqtt_stop_waiting = false;
     _lock_release(&s_smqtt_lock);
+
+    if (stopped && worker != NULL) {
+        // Yield once so Idle can reclaim the already-deleted worker's 6KB stack.
+        vTaskDelay(1);
+    }
+    return stopped ? ESP_OK : ESP_ERR_TIMEOUT;
 }

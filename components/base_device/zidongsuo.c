@@ -4,8 +4,11 @@
 #include "driver/gpio.h"
 #include "driver/ledc.h"
 #include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "device_common.h"
 #include "base_device.h"
+#include "ota_update.h"
 #include "cJSON.h"
 #include "esp_adc/adc_oneshot.h"
 #include "esp_adc/adc_cali.h"
@@ -24,16 +27,28 @@
 static const char *TAG = "zidongsuo";
 
 // Emergency mode flag and related variables
-static bool emergency_mode_flag = false;
+static volatile bool emergency_mode_flag = false;
 static int64_t button_press_start_time = 0;
 static bool button_is_pressed = false;
 static bool long_press_triggered = false;
+
+static StaticSemaphore_t s_servo_mutex_buf;
+static SemaphoreHandle_t s_servo_mutex = NULL;
+static TaskHandle_t s_emergency_task_handle = NULL;
+
+static void zidongsuo_ensure_mutex(void)
+{
+    if (!s_servo_mutex) {
+        s_servo_mutex = xSemaphoreCreateMutexStatic(&s_servo_mutex_buf);
+    }
+}
 
 // Low battery detection counter
 static int low_battery_count = 0;
 static const int LOW_BATTERY_THRESHOLD_COUNT = 3;
 
 // Function declarations
+static void set_servo_angle_internal(float angle, bool allow_during_ota);
 void set_servo_angle(float angle);
 void emergency_mode_task(void *pvParameters);
 
@@ -92,6 +107,12 @@ void on_mqtt_msg_process(char *topic, cJSON *root){
 void on_set_property(char *property_name, cJSON *property_value, int msg_id){
     ESP_LOGI(TAG, "on_set_property property_name:%s", property_name);
     if(strcmp(property_name, "open") == 0){
+        if (emergency_mode_flag) {
+            ESP_LOGW(TAG, "Reject property open=%d while emergency mode is active", property_value->valueint);
+            open_property.value.int_value = 1;
+            gpio_set_level(LED_PIN, 0);
+            return;
+        }
         int value = property_value->valueint;
         open_property.value.int_value = value;
         
@@ -239,6 +260,12 @@ void battery_task(void *pvParameters)
             if (low_battery_count >= LOW_BATTERY_THRESHOLD_COUNT) {
                 ESP_LOGI(TAG, "Battery below 20%% for %d consecutive readings, activating emergency mode", LOW_BATTERY_THRESHOLD_COUNT);
                 emergency_mode_flag = true;
+                set_servo_angle_internal(0.0f, true);
+                gpio_set_level(LED_PIN, 0);
+                ota_request_emergency_abort();
+                if (s_emergency_task_handle != NULL) {
+                    xTaskNotifyGive(s_emergency_task_handle);
+                }
             }
         } else {
             // Reset counter if battery is above 20%
@@ -256,6 +283,7 @@ void battery_task(void *pvParameters)
 // Emergency mode task - opens device every 10 seconds when flag is set
 void emergency_mode_task(void *pvParameters)
 {
+    (void)pvParameters;
     while (1) {
         // Check if button has been pressed for more than 60 seconds
         if (button_is_pressed && !long_press_triggered) {
@@ -269,27 +297,35 @@ void emergency_mode_task(void *pvParameters)
         
         if (emergency_mode_flag) {
             ESP_LOGI(TAG, "Emergency mode active - opening device");
-            
-            // Set open property to 1 (open)
-            device_update_property_int("open", 1);
-            
-            // Update servo position to open (0 degrees)
-            set_servo_angle(0.0f);
-            
-            // Update LED state (turn off LED when open)
+
+            // 1. Drive servo to 0 deg (open) immediately bypassing OTA lock and update LED first.
+            set_servo_angle_internal(0.0f, true);
             gpio_set_level(LED_PIN, 0);
-            
-            // Publish MQTT message about emergency opening
-            cJSON *root = cJSON_CreateObject();
-            cJSON_AddStringToObject(root, "method", "action");
-            cJSON_AddStringToObject(root, "action", "emergency_open");
-            device_publish_event(root);
-            
-            // Wait for 10 seconds before next emergency open
-            vTaskDelay(pdMS_TO_TICKS(10000));
-        } else {
-            // If not in emergency mode, check every second
+
+            // 2. Abort any active Wi-Fi/BLE OTA immediately so it cannot commit/reboot over unlock.
+            if (device_is_ota_output_locked() || ota_is_in_progress()) {
+                ESP_LOGW(TAG, "Emergency unlock overrides active OTA; requesting immediate OTA abort");
+                ota_request_emergency_abort();
+            }
+
+            // Allow servo mechanical travel window before BLE/MQTT notification traffic.
             vTaskDelay(pdMS_TO_TICKS(1000));
+
+            // 3. Report property and event after physical unlock is engaged.
+            device_update_property_int("open", 1);
+
+            cJSON *root = cJSON_CreateObject();
+            if (root) {
+                cJSON_AddStringToObject(root, "method", "action");
+                cJSON_AddStringToObject(root, "action", "emergency_open");
+                device_publish_event(root);
+            }
+
+            // Wait remaining 9 seconds before next periodic emergency open reinforcement
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(9000));
+        } else {
+            // If not in emergency mode, check every second or wake immediately on low-battery trigger
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
         }
     }
 }
@@ -304,11 +340,41 @@ uint32_t angle_to_duty(float angle) {
 }
 
 // Set servo angle
-void set_servo_angle(float angle) {
+static void set_servo_angle_internal(float angle, bool allow_during_ota) {
+    zidongsuo_ensure_mutex();
+    xSemaphoreTake(s_servo_mutex, portMAX_DELAY);
+    if (!allow_during_ota && emergency_mode_flag) {
+        xSemaphoreGive(s_servo_mutex);
+        ESP_LOGW(TAG, "Skip normal servo drive (%.1f) while emergency mode is active", angle);
+        return;
+    }
+    if (!allow_during_ota && device_is_ota_output_locked()) {
+        xSemaphoreGive(s_servo_mutex);
+        ESP_LOGW(TAG, "Skip servo drive while OTA output lock is active");
+        return;
+    }
     uint32_t duty = angle_to_duty(angle);
     ESP_LOGI(TAG, "Setting angle to %.1f, duty: %lu", angle, duty);
     ledc_set_duty(LEDC_MODE, LEDC_CHANNEL, duty);
     ledc_update_duty(LEDC_MODE, LEDC_CHANNEL);
+    xSemaphoreGive(s_servo_mutex);
+}
+
+void set_servo_angle(float angle) {
+    set_servo_angle_internal(angle, false);
+}
+
+void on_device_safe_stop(void) {
+    zidongsuo_ensure_mutex();
+    xSemaphoreTake(s_servo_mutex, portMAX_DELAY);
+    if (emergency_mode_flag) {
+        xSemaphoreGive(s_servo_mutex);
+        ESP_LOGW(TAG, "Emergency mode active; preserve emergency open servo drive");
+        return;
+    }
+    // Release servo PWM pulse cleanly without toggling lock/open semantics.
+    ledc_stop(LEDC_MODE, LEDC_CHANNEL, 0);
+    xSemaphoreGive(s_servo_mutex);
 }
 
 void on_device_init(void){
@@ -375,8 +441,17 @@ void on_device_init(void){
     // Create battery monitoring task
     xTaskCreate(battery_task, "battery_task", 2048, NULL, 5, NULL);
     
-    // Create emergency mode task
-    xTaskCreate(emergency_mode_task, "emergency_mode_task", 2048, NULL, 4, NULL);
+    // Create emergency mode task at priority 6 (above OTA worker priority 5)
+    BaseType_t emg_ret = xTaskCreate(emergency_mode_task, "emergency_mode_task", 3072, NULL, 6, &s_emergency_task_handle);
+    if (emg_ret != pdPASS) {
+        s_emergency_task_handle = NULL;
+        ESP_LOGE(TAG, "Failed to create emergency_mode_task; forcing fail-safe open");
+        emergency_mode_flag = true;
+        open_property.value.int_value = 1;
+        set_servo_angle_internal(0.0f, true);
+        gpio_set_level(LED_PIN, 0);
+        ota_request_emergency_abort();
+    }
 }
 
 esp_err_t on_device_first_ready(void){

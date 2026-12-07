@@ -3,6 +3,7 @@
 #include <string.h>
 #include <math.h>
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "driver/gpio.h"
 #include "driver/ledc.h"
@@ -14,6 +15,8 @@
 #include "nvs.h"
 #include "base_device.h"
 #include "device_common.h"
+
+extern void device_ble_update_property(int index);
 
 static const char *TAG = "CUNZHI01";
 
@@ -103,6 +106,29 @@ DEVICE_PROPERTIES_NUM_DEFINE(device_properties);
 // Internal State
 static esp_timer_handle_t discharge_timer;
 static bool discharge_active = false;
+static portMUX_TYPE s_discharge_mux = portMUX_INITIALIZER_UNLOCKED;
+static StaticSemaphore_t s_cunzhi_output_mutex_buf;
+static SemaphoreHandle_t s_cunzhi_output_mutex = NULL;
+static uint32_t s_stop_epoch = 0;
+static uint32_t s_game_mode_gen = 0;
+
+static void cunzhi_ensure_mutex(void) {
+    if (!s_cunzhi_output_mutex) {
+        s_cunzhi_output_mutex = xSemaphoreCreateMutexStatic(&s_cunzhi_output_mutex_buf);
+    }
+}
+
+static void cunzhi_notify_ble_property(const device_property_t *prop) {
+    if (g_device_mode != MODE_BLE || !prop) {
+        return;
+    }
+    for (int k = 0; k < device_properties_num; k++) {
+        if (device_properties[k] == prop) {
+            device_ble_update_property(k);
+            return;
+        }
+    }
+}
 
 // Discharge State Machine
 typedef enum {
@@ -276,6 +302,7 @@ void init_properties(void) {
 
 void on_device_init(void) {
     ESP_LOGI(TAG, "Initializing CUNZHI01 Device");
+    cunzhi_ensure_mutex();
     init_properties();
     init_gpio();
     init_pwm();
@@ -327,6 +354,11 @@ void on_set_property(char *property_name, cJSON *property_value, int msg_id) {
         }
     } else if (strcmp(property_name, "safe") == 0) {
         nvs_cunzhi01_set();
+    } else if (strcmp(property_name, "game_mode") == 0) {
+        cunzhi_ensure_mutex();
+        xSemaphoreTake(s_cunzhi_output_mutex, portMAX_DELAY);
+        s_game_mode_gen++;
+        xSemaphoreGive(s_cunzhi_output_mutex);
     }
 }
 
@@ -338,15 +370,30 @@ void on_mqtt_msg_process(char *topic, cJSON *root) {
     // Standard processing
 }
 
-void on_device_before_sleep(void) {
-    // Reset game mode
+void on_device_safe_stop(void) {
+    cunzhi_ensure_mutex();
+    xSemaphoreTake(s_cunzhi_output_mutex, portMAX_DELAY);
+    s_stop_epoch++;
     game_mode_property.value.int_value = 0;
-    
-    // Turn off outputs
-    motor_control(0);
-    boost_control(0);
+    shock_property.value.int_value = 0;
+    voltage_property.value.int_value = 0;
+    power_property.value.int_value = 0;
+    portENTER_CRITICAL(&s_discharge_mux);
+    discharge_active = false;
+    discharge_state = DISCHARGE_IDLE;
+    portEXIT_CRITICAL(&s_discharge_mux);
+    if (discharge_timer) {
+        (void)esp_timer_stop(discharge_timer);
+    }
+    ledc_stop(MOTOR_MODE, MOTOR_CHANNEL, 0);
+    ledc_stop(BOOST_MODE, BOOST_CHANNEL, 0);
     gpio_set_level(GPIO_PULSE_DIR_A, 0);
     gpio_set_level(GPIO_PULSE_DIR_B, 0);
+    xSemaphoreGive(s_cunzhi_output_mutex);
+}
+
+void on_device_before_sleep(void) {
+    on_device_safe_stop();
     gpio_set_level(GPIO_BAT_EN, 0);
 }
 
@@ -425,35 +472,74 @@ static void init_adc(void) {
 
 // Timer Callback for Pulse Discharge Sequence
 static void timer_callback(void* arg) {
-    if (!discharge_active) {
-        esp_timer_stop(discharge_timer);
+    (void)arg;
+    portENTER_CRITICAL(&s_discharge_mux);
+    bool active = discharge_active && !device_is_ota_output_locked();
+    discharge_state_t state = discharge_state;
+    if (!active) {
+        discharge_active = false;
+        discharge_state = DISCHARGE_IDLE;
+    }
+    portEXIT_CRITICAL(&s_discharge_mux);
+
+    if (!active) {
+        gpio_set_level(GPIO_PULSE_DIR_A, 0);
+        gpio_set_level(GPIO_PULSE_DIR_B, 0);
+        if (discharge_timer) {
+            (void)esp_timer_stop(discharge_timer);
+        }
         return;
     }
 
-    switch (discharge_state) {
+    switch (state) {
         case DISCHARGE_FORWARD:
             // Forward finished, pause
             gpio_set_level(GPIO_PULSE_DIR_A, 0);
             gpio_set_level(GPIO_PULSE_DIR_B, 0);
-            discharge_state = DISCHARGE_PAUSE;
-            esp_timer_start_once(discharge_timer, 150); // 150us pause
+            portENTER_CRITICAL(&s_discharge_mux);
+            if (discharge_active && !device_is_ota_output_locked()) {
+                discharge_state = DISCHARGE_PAUSE;
+                portEXIT_CRITICAL(&s_discharge_mux);
+                esp_timer_start_once(discharge_timer, 150); // 150us pause
+            } else {
+                discharge_active = false;
+                discharge_state = DISCHARGE_IDLE;
+                portEXIT_CRITICAL(&s_discharge_mux);
+            }
             break;
         case DISCHARGE_PAUSE:
             // Pause finished, reverse
+            portENTER_CRITICAL(&s_discharge_mux);
+            if (!discharge_active || device_is_ota_output_locked()) {
+                discharge_active = false;
+                discharge_state = DISCHARGE_IDLE;
+                portEXIT_CRITICAL(&s_discharge_mux);
+                gpio_set_level(GPIO_PULSE_DIR_A, 0);
+                gpio_set_level(GPIO_PULSE_DIR_B, 0);
+                break;
+            }
+            discharge_state = DISCHARGE_REVERSE;
+            portEXIT_CRITICAL(&s_discharge_mux);
             gpio_set_level(GPIO_PULSE_DIR_A, 0);
             gpio_set_level(GPIO_PULSE_DIR_B, 1); // Reverse
-            discharge_state = DISCHARGE_REVERSE;
             esp_timer_start_once(discharge_timer, 150); // 150us reverse
             break;
         case DISCHARGE_REVERSE:
             // Reverse finished, stop
             gpio_set_level(GPIO_PULSE_DIR_A, 0);
             gpio_set_level(GPIO_PULSE_DIR_B, 0);
+            portENTER_CRITICAL(&s_discharge_mux);
             discharge_state = DISCHARGE_COMPLETE;
             discharge_active = false; // Sequence done
+            portEXIT_CRITICAL(&s_discharge_mux);
             break;
         default:
+            gpio_set_level(GPIO_PULSE_DIR_A, 0);
+            gpio_set_level(GPIO_PULSE_DIR_B, 0);
+            portENTER_CRITICAL(&s_discharge_mux);
             discharge_active = false;
+            discharge_state = DISCHARGE_IDLE;
+            portEXIT_CRITICAL(&s_discharge_mux);
             break;
     }
 }
@@ -468,18 +554,33 @@ static void init_timer(void) {
     esp_timer_create(&timer_args, &discharge_timer);
 }
 
-// Control Functions
-static void motor_control(int power) {
+// Control Functions (caller holds s_cunzhi_output_mutex)
+static void motor_apply_locked(int power) {
+    if (device_is_ota_output_locked()) {
+        ledc_stop(MOTOR_MODE, MOTOR_CHANNEL, 0);
+        return;
+    }
     if (power < 0) power = 0;
     if (power > 255) power = 255;
-    
+
     // Map 0-255 to 0-8191
     uint32_t duty = (uint32_t)power * 8191 / 255;
     ledc_set_duty(MOTOR_MODE, MOTOR_CHANNEL, duty);
     ledc_update_duty(MOTOR_MODE, MOTOR_CHANNEL);
 }
 
-static void boost_control(int voltage) {
+static void motor_control(int power) {
+    cunzhi_ensure_mutex();
+    xSemaphoreTake(s_cunzhi_output_mutex, portMAX_DELAY);
+    motor_apply_locked(power);
+    xSemaphoreGive(s_cunzhi_output_mutex);
+}
+
+static void boost_apply_locked(int voltage) {
+    if (device_is_ota_output_locked()) {
+        ledc_stop(BOOST_MODE, BOOST_CHANNEL, 0);
+        return;
+    }
     int max_voltage = (safe_property.value.int_value == 1) ? 36 : 75;
     if (voltage < 0) voltage = 0;
     if (voltage > max_voltage) voltage = max_voltage;
@@ -490,17 +591,44 @@ static void boost_control(int voltage) {
     }
 }
 
-static void start_discharge_sequence(void) {
-    if (discharge_active) return;
+static void boost_control(int voltage) {
+    cunzhi_ensure_mutex();
+    xSemaphoreTake(s_cunzhi_output_mutex, portMAX_DELAY);
+    boost_apply_locked(voltage);
+    xSemaphoreGive(s_cunzhi_output_mutex);
+}
 
+static void start_discharge_sequence(void) {
+    cunzhi_ensure_mutex();
+    xSemaphoreTake(s_cunzhi_output_mutex, portMAX_DELAY);
+    if (!discharge_timer || device_is_ota_output_locked() ||
+        shock_property.value.int_value != 1 || voltage_property.value.int_value <= 0) {
+        xSemaphoreGive(s_cunzhi_output_mutex);
+        return;
+    }
+    portENTER_CRITICAL(&s_discharge_mux);
+    if (discharge_active || device_is_ota_output_locked()) {
+        portEXIT_CRITICAL(&s_discharge_mux);
+        xSemaphoreGive(s_cunzhi_output_mutex);
+        return;
+    }
     discharge_active = true;
     discharge_state = DISCHARGE_FORWARD;
+    portEXIT_CRITICAL(&s_discharge_mux);
     
     // Start Forward
     gpio_set_level(GPIO_PULSE_DIR_A, 1);
     gpio_set_level(GPIO_PULSE_DIR_B, 0);
     
-    esp_timer_start_once(discharge_timer, 150); // 150us
+    if (esp_timer_start_once(discharge_timer, 150) != ESP_OK) { // 150us
+        gpio_set_level(GPIO_PULSE_DIR_A, 0);
+        gpio_set_level(GPIO_PULSE_DIR_B, 0);
+        portENTER_CRITICAL(&s_discharge_mux);
+        discharge_active = false;
+        discharge_state = DISCHARGE_IDLE;
+        portEXIT_CRITICAL(&s_discharge_mux);
+    }
+    xSemaphoreGive(s_cunzhi_output_mutex);
 }
 
 // Tasks
@@ -510,11 +638,35 @@ static void boost_pid_task(void *arg) {
     float kd = 0.0f;
     float integral = 0.0f;
     float prev_error = 0.0f;
+    cunzhi_ensure_mutex();
 
     while (1) {
-        if (shock_property.value.int_value == 0 || voltage_property.value.int_value == 0) {
+        if (device_is_ota_output_locked() ||
+            shock_property.value.int_value == 0 ||
+            voltage_property.value.int_value == 0) {
             integral = 0;
             prev_error = 0;
+            xSemaphoreTake(s_cunzhi_output_mutex, portMAX_DELAY);
+            if (device_is_ota_output_locked()) {
+                ledc_stop(BOOST_MODE, BOOST_CHANNEL, 0);
+            }
+            xSemaphoreGive(s_cunzhi_output_mutex);
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
+
+        int raw = adc1_get_raw(ADC1_CHANNEL_1);
+
+        xSemaphoreTake(s_cunzhi_output_mutex, portMAX_DELAY);
+        if (device_is_ota_output_locked() ||
+            shock_property.value.int_value == 0 ||
+            voltage_property.value.int_value == 0) {
+            integral = 0;
+            prev_error = 0;
+            if (device_is_ota_output_locked()) {
+                ledc_stop(BOOST_MODE, BOOST_CHANNEL, 0);
+            }
+            xSemaphoreGive(s_cunzhi_output_mutex);
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
@@ -524,7 +676,6 @@ static void boost_pid_task(void *arg) {
         if (target_v > max_voltage) {
             target_v = max_voltage;
         }
-        int raw = adc1_get_raw(ADC1_CHANNEL_1);
         
         // R35 = 510k, R36 = 15k, ratio = 35
         float current_v = (raw / 4095.0f) * 3.3f * 35.0f;
@@ -542,9 +693,10 @@ static void boost_pid_task(void *arg) {
         
         if (output > 200) output = 200; // Limit max duty to 200/255
         if (output < 0) output = 0;
-        
+
         ledc_set_duty(BOOST_MODE, BOOST_CHANNEL, (uint32_t)output);
         ledc_update_duty(BOOST_MODE, BOOST_CHANNEL);
+        xSemaphoreGive(s_cunzhi_output_mutex);
         
         vTaskDelay(pdMS_TO_TICKS(10));
     }
@@ -552,7 +704,9 @@ static void boost_pid_task(void *arg) {
 
 static void pulse_task(void *arg) {
     while (1) {
-        if (shock_property.value.int_value == 1 && voltage_property.value.int_value > 0) {
+        if (!device_is_ota_output_locked() &&
+            shock_property.value.int_value == 1 &&
+            voltage_property.value.int_value > 0) {
             start_discharge_sequence();
         }
         int d = delay_property.value.int_value;
@@ -669,17 +823,81 @@ static int64_t cooldown_end_time = 0;
 static float current_motor_power = 0.0f;
 static int no_kegel_time_ms = 0;
 static int last_game_mode = 0;
+static uint32_t last_stop_epoch = 0;
+static uint32_t last_game_mode_gen = 0;
 static bool cunzhi_count_armed = true;
 static int64_t cunzhi_below_threshold_since = 0;
 
+static void gameplay_reset_local_state(void) {
+    last_game_mode = 0;
+    current_motor_power = 0.0f;
+    active_e_stim_end = 0;
+    active_motor_end = 0;
+    cooldown_end_time = 0;
+    no_kegel_time_ms = 0;
+    cunzhi_count_armed = true;
+    cunzhi_below_threshold_since = 0;
+}
+
+static bool gameplay_can_commit_locked(uint32_t epoch, uint32_t mode_gen, int current_mode) {
+    return !device_is_ota_output_locked() &&
+           epoch == s_stop_epoch &&
+           mode_gen == s_game_mode_gen &&
+           game_mode_property.value.int_value == current_mode;
+}
+
 static void gameplay_task(void *arg) {
+    (void)arg;
+    cunzhi_ensure_mutex();
+
     while (1) {
+        xSemaphoreTake(s_cunzhi_output_mutex, portMAX_DELAY);
+        bool ota_locked = device_is_ota_output_locked();
+        uint32_t epoch = s_stop_epoch;
+        uint32_t mode_gen = s_game_mode_gen;
         int current_mode = game_mode_property.value.int_value;
+        xSemaphoreGive(s_cunzhi_output_mutex);
+
+        if (ota_locked) {
+            gameplay_reset_local_state();
+            last_stop_epoch = epoch;
+            last_game_mode_gen = mode_gen;
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
+        }
+
+        if (epoch != last_stop_epoch) {
+            // Outputs and game_mode were already cleared by on_device_safe_stop().
+            gameplay_reset_local_state();
+            last_stop_epoch = epoch;
+            last_game_mode_gen = mode_gen;
+        }
+
         int64_t current_time = esp_timer_get_time();
 
-        // Check for mode switch
-        if (current_mode != last_game_mode) {
+        // Check for mode switch or explicit game_mode re-entry
+        if (current_mode != last_game_mode || mode_gen != last_game_mode_gen) {
+            bool committed = false;
+            xSemaphoreTake(s_cunzhi_output_mutex, portMAX_DELAY);
+            if (gameplay_can_commit_locked(epoch, mode_gen, current_mode)) {
+                game_cz_count_property.value.int_value = 0;
+                shock_property.value.int_value = 0;
+                voltage_property.value.int_value = 0;
+                power_property.value.int_value = 0;
+                motor_apply_locked(0);
+                boost_apply_locked(0);
+                committed = true;
+            }
+            xSemaphoreGive(s_cunzhi_output_mutex);
+
+            if (!committed) {
+                gameplay_reset_local_state();
+                vTaskDelay(pdMS_TO_TICKS(100));
+                continue;
+            }
+
             last_game_mode = current_mode;
+            last_game_mode_gen = mode_gen;
             game_start_time = current_time;
             active_e_stim_end = 0;
             active_motor_end = 0;
@@ -689,15 +907,10 @@ static void gameplay_task(void *arg) {
             cunzhi_count_armed = true;
             cunzhi_below_threshold_since = 0;
 
-            // Reset cunzhi count on game start / mode switch
-            device_update_property_int("game_cz_count", 0);
-
-            // Turn off outputs if mode changed
-            motor_control(0);
-            boost_control(0);
-            device_update_property_int("shock", 0);
-            device_update_property_int("voltage", 0);
-            device_update_property_int("power", 0);
+            cunzhi_notify_ble_property(&game_cz_count_property);
+            cunzhi_notify_ble_property(&shock_property);
+            cunzhi_notify_ble_property(&voltage_property);
+            cunzhi_notify_ble_property(&power_property);
         }
 
         if (current_mode == 0) {
@@ -708,12 +921,28 @@ static void gameplay_task(void *arg) {
         // Check for game timeout
         int duration_s = game_duration_property.value.int_value;
         if (duration_s > 0 && (current_time - game_start_time) > (int64_t)duration_s * 1000000) {
-            device_update_property_int("game_mode", 0);
-            motor_control(0);
-            boost_control(0);
-            device_update_property_int("shock", 0);
-            device_update_property_int("voltage", 0);
-            device_update_property_int("power", 0);
+            bool committed = false;
+            xSemaphoreTake(s_cunzhi_output_mutex, portMAX_DELAY);
+            if (gameplay_can_commit_locked(epoch, mode_gen, current_mode)) {
+                game_mode_property.value.int_value = 0;
+                shock_property.value.int_value = 0;
+                voltage_property.value.int_value = 0;
+                power_property.value.int_value = 0;
+                motor_apply_locked(0);
+                boost_apply_locked(0);
+                committed = true;
+            }
+            xSemaphoreGive(s_cunzhi_output_mutex);
+
+            if (committed) {
+                gameplay_reset_local_state();
+                cunzhi_notify_ble_property(&game_mode_property);
+                cunzhi_notify_ble_property(&shock_property);
+                cunzhi_notify_ble_property(&voltage_property);
+                cunzhi_notify_ble_property(&power_property);
+            } else {
+                gameplay_reset_local_state();
+            }
             vTaskDelay(pdMS_TO_TICKS(100));
             continue;
         }
@@ -751,38 +980,91 @@ static void gameplay_task(void *arg) {
 
             if (current_time < cooldown_end_time) {
                 // In punishment or cooldown
-                if (current_time > active_e_stim_end) {
-                    device_update_property_int("shock", 0);
-                    boost_control(0);
+                bool turn_off_shock = (current_time > active_e_stim_end);
+                bool committed = false;
+                xSemaphoreTake(s_cunzhi_output_mutex, portMAX_DELAY);
+                if (gameplay_can_commit_locked(epoch, mode_gen, current_mode)) {
+                    if (turn_off_shock) {
+                        shock_property.value.int_value = 0;
+                        boost_apply_locked(0);
+                    }
+                    // Motor forced to 0 during cooldown/punishment
+                    motor_apply_locked(0);
+                    committed = true;
                 }
-                // Motor forced to 0 during cooldown/punishment
+                xSemaphoreGive(s_cunzhi_output_mutex);
+
+                if (!committed) {
+                    gameplay_reset_local_state();
+                    vTaskDelay(pdMS_TO_TICKS(100));
+                    continue;
+                }
                 current_motor_power = 0;
-                motor_control(0);
+                if (turn_off_shock) {
+                    cunzhi_notify_ble_property(&shock_property);
+                }
             } else {
                 if (p1 > p1_thresh && !is_flying) {
                     // Trigger punishment
+                    bool committed = false;
+                    bool inc_count = false;
+                    xSemaphoreTake(s_cunzhi_output_mutex, portMAX_DELAY);
+                    if (gameplay_can_commit_locked(epoch, mode_gen, current_mode)) {
+                        power_property.value.int_value = 0;
+                        motor_apply_locked(0);
+                        voltage_property.value.int_value = e_vol;
+                        shock_property.value.int_value = 1;
+                        boost_apply_locked(e_vol);
+                        if (cunzhi_count_armed) {
+                            game_cz_count_property.value.int_value += 1;
+                            inc_count = true;
+                        }
+                        committed = true;
+                    }
+                    xSemaphoreGive(s_cunzhi_output_mutex);
+
+                    if (!committed) {
+                        gameplay_reset_local_state();
+                        vTaskDelay(pdMS_TO_TICKS(100));
+                        continue;
+                    }
+
                     current_motor_power = 0;
-                    motor_control(0);
-                    device_update_property_int("power", 0);
-
-                    device_update_property_int("voltage", e_vol);
-                    device_update_property_int("shock", 1);
-                    boost_control(e_vol);
-
                     active_e_stim_end = current_time + (int64_t)e_dur * 1000;
                     cooldown_end_time = active_e_stim_end + (int64_t)cooldown * 1000;
-
-                    if (cunzhi_count_armed) {
-                        device_update_property_int("game_cz_count", game_cz_count_property.value.int_value + 1);
+                    if (inc_count) {
                         cunzhi_count_armed = false;
+                    }
+
+                    cunzhi_notify_ble_property(&power_property);
+                    cunzhi_notify_ble_property(&voltage_property);
+                    cunzhi_notify_ble_property(&shock_property);
+                    if (inc_count) {
+                        cunzhi_notify_ble_property(&game_cz_count_property);
                     }
                 } else {
                     // Normal increase
-                    current_motor_power += (m_step * 0.1f);
-                    if (current_motor_power > 255.0f) current_motor_power = 255.0f;
-                    int pwr = (int)current_motor_power;
-                    motor_control(pwr);
-                    device_update_property_int("power", pwr);
+                    float next_motor_power = current_motor_power + (m_step * 0.1f);
+                    if (next_motor_power > 255.0f) next_motor_power = 255.0f;
+                    int pwr = (int)next_motor_power;
+
+                    bool committed = false;
+                    xSemaphoreTake(s_cunzhi_output_mutex, portMAX_DELAY);
+                    if (gameplay_can_commit_locked(epoch, mode_gen, current_mode)) {
+                        power_property.value.int_value = pwr;
+                        motor_apply_locked(pwr);
+                        committed = true;
+                    }
+                    xSemaphoreGive(s_cunzhi_output_mutex);
+
+                    if (!committed) {
+                        gameplay_reset_local_state();
+                        vTaskDelay(pdMS_TO_TICKS(100));
+                        continue;
+                    }
+
+                    current_motor_power = next_motor_power;
+                    cunzhi_notify_ble_property(&power_property);
                 }
             }
         } else if (current_mode == 2) { // Kegel
@@ -802,40 +1084,73 @@ static void gameplay_task(void *arg) {
             }
 
             if (current_time < cooldown_end_time) {
-                if (current_time > active_e_stim_end) {
-                    device_update_property_int("shock", 0);
-                    boost_control(0);
+                bool turn_off_shock = (current_time > active_e_stim_end);
+                bool turn_off_motor = (current_time > active_motor_end);
+                bool committed = false;
+                xSemaphoreTake(s_cunzhi_output_mutex, portMAX_DELAY);
+                if (gameplay_can_commit_locked(epoch, mode_gen, current_mode)) {
+                    if (turn_off_shock) {
+                        shock_property.value.int_value = 0;
+                        boost_apply_locked(0);
+                    }
+                    if (turn_off_motor) {
+                        power_property.value.int_value = 0;
+                        motor_apply_locked(0);
+                    }
+                    committed = true;
                 }
-                if (current_time > active_motor_end) {
-                    motor_control(0);
-                    device_update_property_int("power", 0);
+                xSemaphoreGive(s_cunzhi_output_mutex);
+
+                if (!committed) {
+                    gameplay_reset_local_state();
+                    vTaskDelay(pdMS_TO_TICKS(100));
+                    continue;
+                }
+                if (turn_off_shock) {
+                    cunzhi_notify_ble_property(&shock_property);
+                }
+                if (turn_off_motor) {
+                    cunzhi_notify_ble_property(&power_property);
                 }
                 no_kegel_time_ms = 0; // Don't accumulate during punishment/cooldown
             } else {
                 bool cond_tiptoe = (p2 > p2_thresh);
                 bool cond_kegel = (no_kegel_time_ms >= kegel_t);
 
-                bool triggered = false;
-
                 if (cond_tiptoe || cond_kegel) {
-                    device_update_property_int("voltage", e_vol);
-                    device_update_property_int("shock", 1);
-                    boost_control(e_vol);
+                    bool committed = false;
+                    xSemaphoreTake(s_cunzhi_output_mutex, portMAX_DELAY);
+                    if (gameplay_can_commit_locked(epoch, mode_gen, current_mode)) {
+                        voltage_property.value.int_value = e_vol;
+                        shock_property.value.int_value = 1;
+                        boost_apply_locked(e_vol);
+                        if (cond_kegel) {
+                            power_property.value.int_value = m_power;
+                            motor_apply_locked(m_power);
+                        }
+                        committed = true;
+                    }
+                    xSemaphoreGive(s_cunzhi_output_mutex);
+
+                    if (!committed) {
+                        gameplay_reset_local_state();
+                        vTaskDelay(pdMS_TO_TICKS(100));
+                        continue;
+                    }
+
                     active_e_stim_end = current_time + (int64_t)e_dur * 1000;
-                    triggered = true;
-                }
-
-                if (cond_kegel) {
-                    motor_control(m_power);
-                    device_update_property_int("power", m_power);
-                    active_motor_end = current_time + (int64_t)m_dur * 1000;
-                    triggered = true;
-                }
-
-                if (triggered) {
+                    if (cond_kegel) {
+                        active_motor_end = current_time + (int64_t)m_dur * 1000;
+                    }
                     int64_t punish_end = (active_e_stim_end > active_motor_end) ? active_e_stim_end : active_motor_end;
                     cooldown_end_time = punish_end + (int64_t)cooldown * 1000;
                     no_kegel_time_ms = 0;
+
+                    cunzhi_notify_ble_property(&voltage_property);
+                    cunzhi_notify_ble_property(&shock_property);
+                    if (cond_kegel) {
+                        cunzhi_notify_ble_property(&power_property);
+                    }
                 }
             }
         }

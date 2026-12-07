@@ -20,6 +20,8 @@
 
 __attribute__((weak)) void device_ble_update_property(int index) {}
 __attribute__((weak)) void device_ble_send_message(const char *message) {}
+__attribute__((weak)) bool ble_ota_is_active(void) { return false; }
+__attribute__((weak)) void on_device_safe_stop(void) {}
 
 static const char *TAG = "base_device";
 static const esp_app_desc_t *app_desc = NULL;
@@ -36,17 +38,42 @@ long long last_msg_time = 0;
 volatile int g_device_first_ready_called = 0;
 static SemaphoreHandle_t s_first_ready_mutex;
 static SemaphoreHandle_t s_receive_mutex;
+static portMUX_TYPE s_first_ready_state_mux = portMUX_INITIALIZER_UNLOCKED;
+static portMUX_TYPE s_ota_output_lock_mux = portMUX_INITIALIZER_UNLOCKED;
 static esp_err_t s_first_ready_result = ESP_ERR_INVALID_STATE;
+static bool s_first_ready_failed = false;
+static bool s_ota_output_locked = false;
 
 bool device_is_ready(void)
 {
-    bool ready = false;
-    if (s_first_ready_mutex) {
-        xSemaphoreTake(s_first_ready_mutex, portMAX_DELAY);
-        ready = g_device_first_ready_called && s_first_ready_result == ESP_OK;
-        xSemaphoreGive(s_first_ready_mutex);
-    }
+    portENTER_CRITICAL(&s_first_ready_state_mux);
+    bool ready = g_device_first_ready_called && s_first_ready_result == ESP_OK;
+    portEXIT_CRITICAL(&s_first_ready_state_mux);
     return ready;
+}
+
+bool device_first_ready_has_failed(void)
+{
+    portENTER_CRITICAL(&s_first_ready_state_mux);
+    bool failed = s_first_ready_failed &&
+                  !(g_device_first_ready_called && s_first_ready_result == ESP_OK);
+    portEXIT_CRITICAL(&s_first_ready_state_mux);
+    return failed;
+}
+
+void device_set_ota_output_lock(bool locked)
+{
+    portENTER_CRITICAL(&s_ota_output_lock_mux);
+    s_ota_output_locked = locked;
+    portEXIT_CRITICAL(&s_ota_output_lock_mux);
+}
+
+bool device_is_ota_output_locked(void)
+{
+    portENTER_CRITICAL(&s_ota_output_lock_mux);
+    bool locked = s_ota_output_locked;
+    portEXIT_CRITICAL(&s_ota_output_lock_mux);
+    return locked;
 }
 
 void update_last_msg_time(void){
@@ -166,18 +193,17 @@ static void heartbeat_task(void *arg)
 esp_err_t device_first_ready(void)
 {
     TaskHandle_t heartbeat_handle = NULL;
+    esp_err_t result = ESP_OK;
 
     if (s_first_ready_mutex) {
         xSemaphoreTake(s_first_ready_mutex, portMAX_DELAY);
     }
-    if(g_device_first_ready_called){
-        esp_err_t result = s_first_ready_result;
+    if (device_is_ready()) {
         if (s_first_ready_mutex) {
             xSemaphoreGive(s_first_ready_mutex);
         }
-        return result;
+        return ESP_OK;
     }
-    g_device_first_ready_called = 1;
     ESP_LOGI(TAG, "device_first_ready");
 
     // Do not let heartbeat report until device-specific first-ready succeeds.
@@ -189,17 +215,27 @@ esp_err_t device_first_ready(void)
     }
     xTaskResumeAll();
     if (heartbeat_created != pdPASS) {
-        s_first_ready_result = ESP_ERR_NO_MEM;
+        result = ESP_ERR_NO_MEM;
+        portENTER_CRITICAL(&s_first_ready_state_mux);
+        s_first_ready_result = result;
+        s_first_ready_failed = true;
+        g_device_first_ready_called = 0;
+        portEXIT_CRITICAL(&s_first_ready_state_mux);
         ESP_LOGE(TAG, "Failed to create heartbeat task");
         goto done;
     }
-    
-    s_first_ready_result = on_device_first_ready();
-    if (s_first_ready_result != ESP_OK) {
+
+    result = on_device_first_ready();
+    if (result != ESP_OK) {
         vTaskDelete(heartbeat_handle);
         heartbeat_handle = NULL;
+        portENTER_CRITICAL(&s_first_ready_state_mux);
+        s_first_ready_result = result;
+        s_first_ready_failed = true;
+        g_device_first_ready_called = 0;
+        portEXIT_CRITICAL(&s_first_ready_state_mux);
         ESP_LOGE(TAG, "Device first-ready callback failed: %s",
-                 esp_err_to_name(s_first_ready_result));
+                 esp_err_to_name(result));
         goto done;
     }
     #ifndef BATTERY_CLOSE_EN
@@ -207,8 +243,17 @@ esp_err_t device_first_ready(void)
     gpio_set_direction(BATTERY_ADC_EN, GPIO_MODE_OUTPUT);
     #endif
 
+    portENTER_CRITICAL(&s_first_ready_state_mux);
+    s_first_ready_result = ESP_OK;
+    s_first_ready_failed = false;
+    g_device_first_ready_called = 1;
+    portEXIT_CRITICAL(&s_first_ready_state_mux);
+
     // Confirm the image and signal readiness only after all initialization succeeds.
-    ota_mark_app_valid();
+    esp_err_t ota_err = ota_mark_app_valid();
+    if (ota_err != ESP_OK) {
+        ESP_LOGE(TAG, "First-ready image confirmation failed: %s", esp_err_to_name(ota_err));
+    }
 #ifdef CONNECTED_LED
     led_constant_on_then_off();
 #endif
@@ -218,7 +263,7 @@ done:
     if (s_first_ready_mutex) {
         xSemaphoreGive(s_first_ready_mutex);
     }
-    return s_first_ready_result;
+    return result;
 }
 
 
@@ -233,10 +278,18 @@ static void sleep_check_task(void *arg){
         #endif
         vTaskDelay(pdMS_TO_TICKS(10000));
         ESP_LOGI(TAG, "uptime: %lld, no message time: %lld/%d", esp_timer_get_time() / 1000000, esp_timer_get_time() / 1000000 - last_msg_time, sleep_time_property.value.int_value);
+        if (ble_ota_is_active() || ota_is_in_progress()) {
+            update_last_msg_time();
+            continue;
+        }
         if(esp_timer_get_time() / 1000000 - last_msg_time > sleep_time_property.value.int_value){
             ESP_LOGI(TAG, "long time no message, deep sleep");
             on_device_before_sleep();
             vTaskDelay(pdMS_TO_TICKS(1000));
+            if (ble_ota_is_active() || ota_is_in_progress()) {
+                update_last_msg_time();
+                continue;
+            }
             esp_deep_sleep_start();
         }
     }
@@ -324,6 +377,10 @@ void device_init(void)
 
 void device_handle_action(cJSON *root)
 {
+    if (device_is_ota_output_locked()) {
+        ESP_LOGW(TAG, "Ignoring action while OTA output lock is active");
+        return;
+    }
     cJSON *method_item = cJSON_GetObjectItem(root, "method");
     cJSON *action_item = cJSON_GetObjectItem(root, "action");
     if (cJSON_IsString(method_item) && cJSON_IsString(action_item) &&
@@ -348,6 +405,10 @@ void device_handle_receive_checked(char *topic, int topic_len, char *data, int d
         ESP_LOGW(TAG, "Invalid receive arguments");
         return;
     }
+    if (device_is_ota_output_locked()) {
+        ESP_LOGW(TAG, "Ignoring command while OTA output lock is active");
+        return;
+    }
     if (!device_is_ready()) {
         ESP_LOGW(TAG, "Ignoring command before device first-ready");
         return;
@@ -355,6 +416,14 @@ void device_handle_receive_checked(char *topic, int topic_len, char *data, int d
 
     if (s_receive_mutex) {
         xSemaphoreTakeRecursive(s_receive_mutex, portMAX_DELAY);
+    }
+
+    if (device_is_ota_output_locked()) {
+        ESP_LOGW(TAG, "Ignoring command after acquiring receive mutex: OTA output lock active");
+        if (s_receive_mutex) {
+            xSemaphoreGiveRecursive(s_receive_mutex);
+        }
+        return;
     }
 
     if (validate_fn && !validate_fn(ctx)) {
@@ -487,7 +556,47 @@ void mqtt_msg_process(char *topic, int topic_len, char *data, int data_len)
     device_handle_receive(topic, topic_len, data, data_len);
 }
 
-esp_err_t set_property(char *property_name, cJSON *property_value, int msg_id)
+static esp_err_t set_property_internal(char *property_name, cJSON *property_value,
+                                       int msg_id, bool allow_during_ota_lock);
+
+void device_safe_stop_outputs(void)
+{
+    static const char *const output_names[] = {
+        "game_mode", "shock", "voltage", "power", "motor", "pump", "deflate",
+    };
+    bool ready = device_is_ready();
+    if (s_receive_mutex) {
+        xSemaphoreTakeRecursive(s_receive_mutex, portMAX_DELAY);
+    }
+    for (size_t n = 0; n < sizeof(output_names) / sizeof(output_names[0]); ++n) {
+        for (int i = 0; i < device_properties_num; ++i) {
+            device_property_t *p = device_properties[i];
+            if (!p->writeable || strcmp(p->name, output_names[n]) != 0 ||
+                (p->value_type != PROPERTY_TYPE_INT && p->value_type != PROPERTY_TYPE_FLOAT)) {
+                continue;
+            }
+            if (ready) {
+                cJSON *zero = cJSON_CreateNumber(0);
+                // Safe stop must still invoke the setter if the heap is exhausted.
+                cJSON zero_fallback = {.type = cJSON_Number};
+                set_property_internal(p->name, zero ? zero : &zero_fallback, 0, true);
+                cJSON_Delete(zero);
+            } else if (p->value_type == PROPERTY_TYPE_INT) {
+                p->value.int_value = 0;
+            } else {
+                p->value.float_value = 0.0f;
+            }
+            break;
+        }
+    }
+    on_device_safe_stop();
+    if (s_receive_mutex) {
+        xSemaphoreGiveRecursive(s_receive_mutex);
+    }
+}
+
+static esp_err_t set_property_internal(char *property_name, cJSON *property_value,
+                                       int msg_id, bool allow_during_ota_lock)
 {
     esp_err_t result = ESP_OK;
 
@@ -495,12 +604,21 @@ esp_err_t set_property(char *property_name, cJSON *property_value, int msg_id)
         ESP_LOGW(TAG, "Invalid property update");
         return ESP_ERR_INVALID_ARG;
     }
+    if (!allow_during_ota_lock && device_is_ota_output_locked()) {
+        ESP_LOGW(TAG, "Ignoring property update for %s while OTA output lock is active", property_name);
+        return ESP_ERR_INVALID_STATE;
+    }
     if (!device_is_ready()) {
         ESP_LOGW(TAG, "Ignoring property update before device first-ready");
         return ESP_ERR_INVALID_STATE;
     }
     if (s_receive_mutex) {
         xSemaphoreTakeRecursive(s_receive_mutex, portMAX_DELAY);
+    }
+    if (!allow_during_ota_lock && device_is_ota_output_locked()) {
+        ESP_LOGW(TAG, "Ignoring property update for %s after lock: OTA output lock active", property_name);
+        result = ESP_ERR_INVALID_STATE;
+        goto done;
     }
 
     char *json_string = cJSON_Print(property_value);
@@ -563,6 +681,11 @@ done:
         xSemaphoreGiveRecursive(s_receive_mutex);
     }
     return result;
+}
+
+esp_err_t set_property(char *property_name, cJSON *property_value, int msg_id)
+{
+    return set_property_internal(property_name, property_value, msg_id, false);
 }
 
 void get_property(char *property_name, int msg_id)

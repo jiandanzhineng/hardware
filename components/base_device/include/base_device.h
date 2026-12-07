@@ -105,9 +105,9 @@
 #endif
 
 // device_ble_service 为每个属性建 4 个 attribute（characteristic 声明、value、
-// CCCD、User Description），加上服务本身的 10 个固定 attribute。CCCD 只有
+// CCCD、User Description），加上服务本身的 15 个固定 attribute（含 OTA）。CCCD 只有
 // readable 属性才有，所以这是最坏情况的上界。
-#define DEVICE_BLE_BASE_ATTR_COUNT   10
+#define DEVICE_BLE_BASE_ATTR_COUNT   15
 #define DEVICE_BLE_ATTR_PER_PROPERTY 4
 #define DEVICE_BLE_ATTR_COUNT_MAX(n) \
     (DEVICE_BLE_BASE_ATTR_COUNT + (n) * DEVICE_BLE_ATTR_PER_PROPERTY)
@@ -140,6 +140,10 @@ esp_err_t set_property(char *property_name, cJSON *property_value, int msg_id);
 void get_property(char *property_name, int msg_id);
 void device_init(void);
 esp_err_t device_first_ready(void);
+bool device_first_ready_has_failed(void);
+void device_set_ota_output_lock(bool locked);
+bool device_is_ota_output_locked(void);
+void device_safe_stop_outputs(void);
 bool device_is_ready(void);
 void device_report_all_properties(void);
 // Serializes once, publishes to MQTT and serial when available, and releases root.
