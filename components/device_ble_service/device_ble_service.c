@@ -3,6 +3,8 @@
 #include <string.h>
 #include <sys/lock.h>
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "esp_gap_ble_api.h"
 #include "esp_gatt_common_api.h"
 #include "esp_gatts_api.h"
@@ -31,9 +33,11 @@
 #define APP_ID              1
 #define BLE_MESSAGE_MAX_LEN 256
 #define BLE_DEFAULT_MTU      23
-#define BOOT_HEALTH_DELAY_US (10ULL * 1000000ULL)
+#define BOOT_HEALTH_DELAY_US (5ULL * 1000000ULL)
 
 static _lock_t s_state_lock;
+static int s_writing_prop_index = -1;
+static TaskHandle_t s_writing_prop_task = NULL;
 static esp_gatts_attr_db_t *gatt_db = NULL;
 static uint16_t *handle_table = NULL;
 static int total_attr_count = 0;
@@ -113,6 +117,27 @@ enum {
 };
 _Static_assert(IDX_BASE_ATTR_COUNT == DEVICE_BLE_BASE_ATTR_COUNT,
                "DEVICE_BLE_BASE_ATTR_COUNT must match base GATT attribute table");
+
+static void serialize_property_locked(int i)
+{
+    device_property_t *p = device_properties[i];
+    if (p->value_type == PROPERTY_TYPE_INT) {
+        int v = p->value.int_value;
+        prop_value_buf[i][0] = (uint8_t)(v & 0xFF);
+        prop_value_buf[i][1] = (uint8_t)((v >> 8) & 0xFF);
+        prop_value_buf[i][2] = (uint8_t)((v >> 16) & 0xFF);
+        prop_value_buf[i][3] = (uint8_t)((v >> 24) & 0xFF);
+        prop_value_len[i] = 4;
+    } else if (p->value_type == PROPERTY_TYPE_FLOAT) {
+        float f = p->value.float_value;
+        memcpy(prop_value_buf[i], &f, 4);
+        prop_value_len[i] = 4;
+    } else {
+        uint16_t l = strnlen(p->value.string_value, PROPERTY_VALUE_MAX);
+        memcpy(prop_value_buf[i], p->value.string_value, l);
+        prop_value_len[i] = l;
+    }
+}
 
 static void free_gatt_table_locked(void)
 {
@@ -242,7 +267,7 @@ static esp_err_t build_gatt_table(void) {
     gatt_db[idx].att_desc.value = (uint8_t *)&char_prop_write;
     idx++;
 
-    gatt_db[idx].attr_control.auto_rsp = ESP_GATT_AUTO_RSP;
+    gatt_db[idx].attr_control.auto_rsp = ESP_GATT_RSP_BY_APP;
     gatt_db[idx].att_desc.uuid_length = ESP_UUID_LEN_16;
     gatt_db[idx].att_desc.uuid_p = (uint8_t *)&command_char_uuid;
     gatt_db[idx].att_desc.perm = ESP_GATT_PERM_WRITE;
@@ -358,7 +383,7 @@ static esp_err_t build_gatt_table(void) {
         }
         prop_value_len[i] = curlen;
 
-        gatt_db[idx].attr_control.auto_rsp = ESP_GATT_AUTO_RSP;
+        gatt_db[idx].attr_control.auto_rsp = p->writeable ? ESP_GATT_RSP_BY_APP : ESP_GATT_AUTO_RSP;
         gatt_db[idx].att_desc.uuid_length = ESP_UUID_LEN_16;
         gatt_db[idx].att_desc.uuid_p = (uint8_t *)&prop_uuid16_arr[i];
         gatt_db[idx].att_desc.perm = perm;
@@ -468,23 +493,61 @@ static void store_cccd_locked(uint8_t *cccd, int property_index, const uint8_t *
     }
 }
 
-static void handle_cccd_read(esp_gatt_if_t gatts_if, const esp_ble_gatts_cb_param_t *param)
+static void handle_attr_read(esp_gatt_if_t gatts_if, const esp_ble_gatts_cb_param_t *param)
 {
     esp_gatt_rsp_t rsp = {0};
     esp_gatt_status_t status = ESP_GATT_BUSY;
+    bool handled = false;
     _lock_acquire(&s_state_lock);
     uint8_t *cccd = handle_table ? find_cccd_locked(param->read.handle, NULL) : NULL;
-    bool handled = cccd != NULL;
-    if (handled && s_service_running && s_connected && s_conn_id == param->read.conn_id) {
-        uint16_t offset = param->read.offset;
-        if (offset > 2) {
-            status = ESP_GATT_INVALID_OFFSET;
-        } else {
-            status = ESP_GATT_OK;
-            rsp.attr_value.handle = param->read.handle;
-            rsp.attr_value.offset = offset;
-            rsp.attr_value.len = 2 - offset;
-            memcpy(rsp.attr_value.value, cccd + offset, rsp.attr_value.len);
+    if (cccd) {
+        handled = true;
+        if (s_service_running && s_connected && s_conn_id == param->read.conn_id) {
+            uint16_t offset = param->read.offset;
+            if (offset > 2) {
+                status = ESP_GATT_INVALID_OFFSET;
+            } else {
+                status = ESP_GATT_OK;
+                rsp.attr_value.handle = param->read.handle;
+                rsp.attr_value.offset = offset;
+                rsp.attr_value.len = 2 - offset;
+                memcpy(rsp.attr_value.value, cccd + offset, rsp.attr_value.len);
+            }
+        }
+    } else if (handle_table && prop_value_index && prop_value_buf && prop_value_len) {
+        for (int i = 0; i < device_properties_num; ++i) {
+            if (prop_value_index[i] >= 0 &&
+                handle_table[prop_value_index[i]] == param->read.handle &&
+                device_properties[i]->writeable) {
+                handled = true;
+                if (s_service_running && s_connected && s_conn_id == param->read.conn_id) {
+                    uint16_t offset = param->read.offset;
+                    if (offset == 0) {
+                        serialize_property_locked(i);
+                    }
+                    uint16_t total_len = prop_value_len[i];
+                    if (offset > total_len) {
+                        status = ESP_GATT_INVALID_OFFSET;
+                    } else {
+                        uint16_t rem = total_len - offset;
+                        uint16_t max_chunk = (s_mtu > 1) ? (uint16_t)(s_mtu - 1) : (uint16_t)(BLE_DEFAULT_MTU - 1);
+                        if (rem > max_chunk) {
+                            rem = max_chunk;
+                        }
+                        if (rem > sizeof(rsp.attr_value.value)) {
+                            rem = sizeof(rsp.attr_value.value);
+                        }
+                        status = ESP_GATT_OK;
+                        rsp.attr_value.handle = param->read.handle;
+                        rsp.attr_value.offset = offset;
+                        rsp.attr_value.len = rem;
+                        if (rem > 0) {
+                            memcpy(rsp.attr_value.value, prop_value_buf[i] + offset, rem);
+                        }
+                    }
+                }
+                break;
+            }
         }
     }
     _lock_release(&s_state_lock);
@@ -571,6 +634,17 @@ static void handle_ota_ctrl_execute(esp_gatt_if_t gatts_if, const esp_ble_gatts_
 static void confirm_boot_health(void *arg)
 {
     (void)arg;
+    _lock_acquire(&s_state_lock);
+    bool service_ok = s_ble_service_started && s_service_running && handle_table != NULL;
+    _lock_release(&s_state_lock);
+    if (!service_ok) {
+        ESP_LOGW(TAG, "Skip boot health confirmation: GATT service is not running");
+        return;
+    }
+    if (device_first_ready_has_failed()) {
+        ESP_LOGW(TAG, "Skip boot health confirmation: device_first_ready failed, keep pending verify for rollback");
+        return;
+    }
     const esp_partition_t *running = esp_ota_get_running_partition();
     esp_ota_img_states_t state;
     if (running && esp_ota_get_state_partition(running, &state) == ESP_OK &&
@@ -786,7 +860,7 @@ static void gatts_profile_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_
             _lock_release(&s_state_lock);
             break;
         case ESP_GATTS_READ_EVT:
-            handle_cccd_read(gatts_if, param);
+            handle_attr_read(gatts_if, param);
             break;
         case ESP_GATTS_EXEC_WRITE_EVT:
             handle_ota_ctrl_execute(gatts_if, param);
@@ -864,6 +938,10 @@ static void gatts_profile_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_
             }
             _lock_release(&s_state_lock);
             if (!active) {
+                if (param->write.need_rsp) {
+                    esp_ble_gatts_send_response(gatts_if, param->write.conn_id,
+                                                param->write.trans_id, ESP_GATT_BUSY, NULL);
+                }
                 break;
             }
             ESP_LOGI(TAG, "ESP_GATTS_WRITE_EVT, conn_id = %d, handle = %d, len = %d", param->write.conn_id, param->write.handle, param->write.len);
@@ -874,24 +952,32 @@ static void gatts_profile_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_
                     status = ESP_GATT_REQ_NOT_SUPPORTED;
                 } else if (param->write.len != sizeof(mode_value)) {
                     status = ESP_GATT_INVALID_ATTR_LEN;
+                } else if (ota_is_in_progress() || device_is_ota_output_locked() || ble_ota_is_active()) {
+                    ESP_LOGW(TAG, "Reject 0xFF02 mode write while OTA is active");
+                    status = ESP_GATT_BUSY;
                 } else if (!device_ble_try_lock_wifi()) {
                     status = ESP_GATT_BUSY;
                 } else {
-                    uint8_t v = param->write.value[0];
-                    if (v == 0x01) {
-                        if (!app_enter_ble_mode()) {
-                            ESP_LOGW(TAG, "Reject BLE mode switch: BLE release in progress");
-                            status = ESP_GATT_BUSY;
-                        } else {
-                            mqtt_app_stop();
-                            esp_wifi_stop();
-                            ESP_LOGI(TAG, "Mode: BLE");
-                            trigger_ready = true;
+                    if (ota_is_in_progress() || device_is_ota_output_locked() || ble_ota_is_active()) {
+                        ESP_LOGW(TAG, "Reject 0xFF02 mode write while OTA is active");
+                        status = ESP_GATT_BUSY;
+                    } else {
+                        uint8_t v = param->write.value[0];
+                        if (v == 0x01) {
+                            if (!app_enter_ble_mode()) {
+                                ESP_LOGW(TAG, "Reject BLE mode switch: BLE release in progress");
+                                status = ESP_GATT_BUSY;
+                            } else {
+                                mqtt_app_stop();
+                                esp_wifi_stop();
+                                ESP_LOGI(TAG, "Mode: BLE");
+                                trigger_ready = true;
+                            }
+                        } else if (v == 0x00) {
+                            app_enter_wifi_mode();
+                            esp_wifi_start();
+                            ESP_LOGI(TAG, "Mode: WiFi");
                         }
-                    } else if (v == 0x00) {
-                        app_enter_wifi_mode();
-                        esp_wifi_start();
-                        ESP_LOGI(TAG, "Mode: WiFi");
                     }
                     device_ble_unlock_wifi();
                 }
@@ -910,33 +996,54 @@ static void gatts_profile_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_
                     break;
                 }
             } else if (handle_table[IDX_COMMAND_VAL] == param->write.handle) {
+                esp_gatt_status_t status = ESP_GATT_OK;
+                if (param->write.is_prep) {
+                    status = ESP_GATT_REQ_NOT_SUPPORTED;
+                } else if (ota_is_in_progress() || device_is_ota_output_locked() || ble_ota_is_active()) {
+                    ESP_LOGW(TAG, "Reject 0xFF03 command write while OTA is active");
+                    status = ESP_GATT_BUSY;
+                }
+                if (param->write.need_rsp) {
+                    esp_ble_gatts_send_response(gatts_if, param->write.conn_id,
+                                                param->write.trans_id, status, NULL);
+                }
+                if (status != ESP_GATT_OK) {
+                    break;
+                }
                 ESP_LOGI(TAG, "Received command %d bytes:", param->write.len);
                 esp_log_buffer_hex(TAG, param->write.value, param->write.len);
                 device_handle_receive("ble", 3, (char *)param->write.value, param->write.len);
             } else {
+                bool matched_prop = false;
                 for (int i = 0; i < device_properties_num; i++) {
                     if (prop_value_index[i] >= 0 && handle_table[prop_value_index[i]] == param->write.handle) {
+                        matched_prop = true;
                         device_property_t *p = device_properties[i];
-                        bool property_updated = false;
-                        if (p->value_type == PROPERTY_TYPE_INT) {
+                        esp_gatt_status_t status = ESP_GATT_OK;
+                        cJSON *val = NULL;
+
+                        if (param->write.is_prep) {
+                            status = ESP_GATT_REQ_NOT_SUPPORTED;
+                        } else if (!p->writeable) {
+                            status = ESP_GATT_WRITE_NOT_PERMIT;
+                        } else if (ota_is_in_progress() || device_is_ota_output_locked() || ble_ota_is_active()) {
+                            ESP_LOGW(TAG, "Reject write to %s while OTA is active", p->name);
+                            status = ESP_GATT_BUSY;
+                        } else if (p->value_type == PROPERTY_TYPE_INT) {
                             int v = 0;
                             for (int b = 0; b < param->write.len && b < 4; b++) {
                                 v |= ((int)param->write.value[b]) << (8 * b);
                             }
                             esp_log_buffer_hex(TAG, param->write.value, param->write.len);
                             ESP_LOGI(TAG, "Set %s to %d", p->name, v);
-                            cJSON *val = cJSON_CreateNumber(v);
-                            if (set_property(p->name, val, 0) == ESP_OK) {
-                                prop_value_buf[i][0] = (uint8_t)(v & 0xFF);
-                                prop_value_buf[i][1] = (uint8_t)((v >> 8) & 0xFF);
-                                prop_value_buf[i][2] = (uint8_t)((v >> 16) & 0xFF);
-                                prop_value_buf[i][3] = (uint8_t)((v >> 24) & 0xFF);
-                                prop_value_len[i] = 4;
-                                property_updated = true;
+                            val = cJSON_CreateNumber(v);
+                            if (!val) {
+                                status = ESP_GATT_NO_RESOURCES;
                             }
-                            cJSON_Delete(val);
                         } else if (p->value_type == PROPERTY_TYPE_FLOAT) {
-                            if (param->write.len >= 4) {
+                            if (param->write.len < 4) {
+                                status = ESP_GATT_INVALID_ATTR_LEN;
+                            } else {
                                 int mantissa = (int)(param->write.value[0] | (param->write.value[1] << 8) | (param->write.value[2] << 16));
                                 if (mantissa & 0x800000) mantissa |= ~0xFFFFFF;
                                 int exponent = (param->write.value[3] >= 128) ? (param->write.value[3] - 256) : param->write.value[3];
@@ -945,13 +1052,10 @@ static void gatts_profile_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_
                                 while (exponent < 0) { f /= 10.0f; exponent++; }
                                 esp_log_buffer_hex(TAG, param->write.value, 4);
                                 ESP_LOGI(TAG, "Set %s to %f", p->name, f);
-                                cJSON *val = cJSON_CreateNumber(f);
-                                if (set_property(p->name, val, 0) == ESP_OK) {
-                                    memcpy(prop_value_buf[i], &f, 4);
-                                    prop_value_len[i] = 4;
-                                    property_updated = true;
+                                val = cJSON_CreateNumber(f);
+                                if (!val) {
+                                    status = ESP_GATT_NO_RESOURCES;
                                 }
-                                cJSON_Delete(val);
                             }
                         } else {
                             uint16_t l = param->write.len;
@@ -959,22 +1063,83 @@ static void gatts_profile_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_
                             char string_value[PROPERTY_VALUE_MAX];
                             memcpy(string_value, param->write.value, l);
                             string_value[l] = 0;
-                            cJSON *val = cJSON_CreateString(string_value);
-                            if (set_property(p->name, val, 0) == ESP_OK) {
-                                memcpy(prop_value_buf[i], string_value, l);
-                                prop_value_len[i] = l;
+                            val = cJSON_CreateString(string_value);
+                            if (!val) {
+                                status = ESP_GATT_NO_RESOURCES;
+                            }
+                        }
+
+                        bool property_updated = false;
+                        bool notify = false;
+                        uint16_t prop_handle = 0;
+                        esp_gatt_if_t prop_gatts_if = s_gatts_if;
+                        uint8_t value_copy[PROPERTY_VALUE_MAX];
+                        uint16_t len_copy = 0;
+
+                        if (status == ESP_GATT_OK && val != NULL) {
+                            _lock_acquire(&s_state_lock);
+                            s_writing_prop_index = i;
+                            s_writing_prop_task = xTaskGetCurrentTaskHandle();
+                            _lock_release(&s_state_lock);
+
+                            esp_err_t set_err = set_property(p->name, val, 0);
+
+                            _lock_acquire(&s_state_lock);
+                            s_writing_prop_index = -1;
+                            s_writing_prop_task = NULL;
+                            if (set_err == ESP_OK && s_service_running && handle_table &&
+                                prop_value_index && prop_value_index[i] >= 0 && prop_value_buf && prop_value_len) {
+                                serialize_property_locked(i);
+                                prop_handle = handle_table[prop_value_index[i]];
+                                prop_gatts_if = s_gatts_if;
+                                len_copy = prop_value_len[i];
+                                if (len_copy > 0) {
+                                    memcpy(value_copy, prop_value_buf[i], len_copy);
+                                }
+                                notify = prop_notify_enabled[i] && s_connected &&
+                                         s_conn_id == param->write.conn_id;
                                 property_updated = true;
                             }
-                            cJSON_Delete(val);
+                            _lock_release(&s_state_lock);
+
+                            if (set_err != ESP_OK) {
+                                if (device_is_ota_output_locked() || ble_ota_is_active()) {
+                                    status = ESP_GATT_BUSY;
+                                } else if (set_err == ESP_ERR_INVALID_ARG) {
+                                    status = ESP_GATT_INVALID_PDU;
+                                } else {
+                                    status = ESP_GATT_BUSY;
+                                }
+                            }
                         }
-                        if (property_updated && prop_notify_enabled[i]) {
-                            esp_ble_gatts_send_indicate(s_gatts_if, param->write.conn_id, handle_table[prop_value_index[i]], prop_value_len[i], prop_value_buf[i], false);
+                        cJSON_Delete(val);
+
+                        if (param->write.need_rsp) {
+                            esp_ble_gatts_send_response(gatts_if, param->write.conn_id,
+                                                        param->write.trans_id, status, NULL);
+                        }
+                        if (property_updated) {
+                            esp_ble_gatts_set_attr_value(prop_handle, len_copy, value_copy);
+                            if (notify) {
+                                esp_ble_gatts_send_indicate(prop_gatts_if, param->write.conn_id,
+                                                            prop_handle, len_copy, value_copy, false);
+                            }
+                        }
+                        if (status != ESP_GATT_OK) {
+                            break;
                         }
                         break;
                     }
                 }
+                if (!matched_prop && param->write.need_rsp) {
+                    esp_ble_gatts_send_response(gatts_if, param->write.conn_id,
+                                                param->write.trans_id, ESP_GATT_INVALID_HANDLE, NULL);
+                    break;
+                }
             }
-            update_last_msg_time();
+            if (!device_is_ota_output_locked() && !ble_ota_is_active()) {
+                update_last_msg_time();
+            }
             break;
         }
         default:
@@ -1065,23 +1230,11 @@ void device_ble_update_property(int i){
         _lock_release(&s_state_lock);
         return;
     }
-    device_property_t *p = device_properties[i];
-    if (p->value_type == PROPERTY_TYPE_INT){
-        int v = p->value.int_value;
-        prop_value_buf[i][0] = (uint8_t)(v & 0xFF);
-        prop_value_buf[i][1] = (uint8_t)((v >> 8) & 0xFF);
-        prop_value_buf[i][2] = (uint8_t)((v >> 16) & 0xFF);
-        prop_value_buf[i][3] = (uint8_t)((v >> 24) & 0xFF);
-        prop_value_len[i] = 4;
-    } else if (p->value_type == PROPERTY_TYPE_FLOAT){
-        float f = p->value.float_value;
-        memcpy(prop_value_buf[i], &f, 4);
-        prop_value_len[i] = 4;
-    } else {
-        uint16_t l = strnlen(p->value.string_value, PROPERTY_VALUE_MAX);
-        memcpy(prop_value_buf[i], p->value.string_value, l);
-        prop_value_len[i] = l;
+    if (s_writing_prop_index == i && s_writing_prop_task == xTaskGetCurrentTaskHandle()) {
+        _lock_release(&s_state_lock);
+        return;
     }
+    serialize_property_locked(i);
     uint16_t handle = handle_table[prop_value_index[i]];
     esp_gatt_if_t gatts_if = s_gatts_if;
     int conn_id = conn_id_last;

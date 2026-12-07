@@ -14,6 +14,7 @@
 #include "driver/i2c.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "device_common.h"
 #include "base_device.h"
@@ -67,6 +68,7 @@ device_property_t *device_properties[] = {
 DEVICE_PROPERTIES_NUM_DEFINE(device_properties);
 
 static volatile bool s_suck_hold = false;
+static volatile bool s_key2_held = false;
 static volatile bool s_sine_mode = false;
 static volatile int s_motor_cycle = 0;
 static int64_t s_sine_start_us = 0;
@@ -78,10 +80,10 @@ static void init_gpio(void);
 static void init_pwm(void);
 static void init_buttons(void);
 static void apply_air(void);
-static void apply_motor_output(int speed);
+static void apply_motor_output_locked(int speed);
 static void apply_motor(void);
 static void motor_cycle_next(void);
-static void clamp_pressures(void);
+static bool clamp_pressures(void);
 static void publish_key_clicked(void);
 static esp_err_t i2c_master_init(void);
 static void pressure_sensor_init(void);
@@ -165,21 +167,45 @@ static void init_pwm(void)
     ledc_channel_config(&ch);
 }
 
-static void clamp_pressures(void)
+static StaticSemaphore_t s_rt01_output_mutex_buf;
+static SemaphoreHandle_t s_rt01_output_mutex = NULL;
+
+static void rt01_ensure_mutex(void)
+{
+    if (!s_rt01_output_mutex) {
+        s_rt01_output_mutex = xSemaphoreCreateMutexStatic(&s_rt01_output_mutex_buf);
+    }
+}
+
+static bool clamp_pressures(void)
 {
     float min_p = min_pressure_property.value.float_value;
     if (min_p < -40.0f) min_p = -40.0f;
     if (min_p > 0.0f) min_p = 0.0f;
     min_pressure_property.value.float_value = min_p;
 
-    float target = target_pressure_property.value.float_value;
+    float old_target = target_pressure_property.value.float_value;
+    float target = old_target;
     if (target < min_p) target = min_p;
     if (target > 40.0f) target = 40.0f;
     target_pressure_property.value.float_value = target;
+    return target != old_target;
 }
 
 static void apply_air(void)
 {
+    rt01_ensure_mutex();
+    xSemaphoreTake(s_rt01_output_mutex, portMAX_DELAY);
+    if (device_is_ota_output_locked()) {
+        // During OTA the pump must stay off, but the valve still follows
+        // `deflate` so the physical KEY2 can always release pressure.
+        // Remote deflate writes are rejected by the common OTA gate, so a
+        // non-zero value here can only come from a manual key press.
+        gpio_set_level(GPIO_PUM, 0);
+        gpio_set_level(GPIO_YV, deflate_property.value.int_value ? 1 : 0);
+        xSemaphoreGive(s_rt01_output_mutex);
+        return;
+    }
     bool deflate = deflate_property.value.int_value != 0;
     bool pump = false;
     if (!deflate && s_pressure > min_pressure_property.value.float_value) {
@@ -190,10 +216,16 @@ static void apply_air(void)
     }
     gpio_set_level(GPIO_YV, deflate ? 1 : 0);
     gpio_set_level(GPIO_PUM, pump ? 1 : 0);
+    xSemaphoreGive(s_rt01_output_mutex);
 }
 
-static void apply_motor_output(int speed)
+static void apply_motor_output_locked(int speed)
 {
+    if (device_is_ota_output_locked()) {
+        ledc_stop(MOTOR_MODE, MOTOR_CH_A, 0);
+        ledc_stop(MOTOR_MODE, MOTOR_CH_B, 0);
+        return;
+    }
     if (speed > 100) speed = 100;
     if (speed < -100) speed = -100;
     uint32_t duty = (uint32_t)(abs(speed) * MOTOR_DUTY_MAX / 100);
@@ -207,16 +239,28 @@ static void apply_motor_output(int speed)
     ledc_update_duty(MOTOR_MODE, MOTOR_CH_B);
 }
 
-static void apply_motor(void)
+static void apply_motor_locked(void)
 {
+    if (device_is_ota_output_locked()) {
+        apply_motor_output_locked(0);
+        return;
+    }
     if (s_sine_mode) {
         float t = (esp_timer_get_time() - s_sine_start_us) / 1000000.0f;
         float phase = 2.0f * (float)M_PI * t / SINE_PERIOD_S;
         int amp = abs(motor_property.value.int_value);
-        apply_motor_output((int)lroundf((float)amp * sinf(phase)));
+        apply_motor_output_locked((int)lroundf((float)amp * sinf(phase)));
     } else {
-        apply_motor_output(motor_property.value.int_value);
+        apply_motor_output_locked(motor_property.value.int_value);
     }
+}
+
+static void apply_motor(void)
+{
+    rt01_ensure_mutex();
+    xSemaphoreTake(s_rt01_output_mutex, portMAX_DELAY);
+    apply_motor_locked();
+    xSemaphoreGive(s_rt01_output_mutex);
 }
 
 static int motor_abs_or_max(void)
@@ -227,6 +271,12 @@ static int motor_abs_or_max(void)
 
 static void motor_cycle_next(void)
 {
+    rt01_ensure_mutex();
+    xSemaphoreTake(s_rt01_output_mutex, portMAX_DELAY);
+    if (device_is_ota_output_locked()) {
+        xSemaphoreGive(s_rt01_output_mutex);
+        return;
+    }
     if (s_motor_cycle == 0) {
         s_motor_cycle = 1;
         s_sine_mode = false;
@@ -245,12 +295,21 @@ static void motor_cycle_next(void)
         s_sine_mode = false;
         motor_property.value.int_value = 0;
     }
-    device_update_property_int("motor", motor_property.value.int_value);
-    apply_motor();
+    int updated_motor = motor_property.value.int_value;
+    apply_motor_locked();
+    xSemaphoreGive(s_rt01_output_mutex);
+    device_update_property_int("motor", updated_motor);
 }
 
 static void motor_from_remote(int speed)
 {
+    rt01_ensure_mutex();
+    xSemaphoreTake(s_rt01_output_mutex, portMAX_DELAY);
+    if (device_is_ota_output_locked()) {
+        apply_motor_output_locked(0);
+        xSemaphoreGive(s_rt01_output_mutex);
+        return;
+    }
     if (speed > 100) speed = 100;
     if (speed < -100) speed = -100;
     s_sine_mode = false;
@@ -258,7 +317,8 @@ static void motor_from_remote(int speed)
     if (speed > 0) s_motor_cycle = 1;
     else if (speed < 0) s_motor_cycle = 2;
     else s_motor_cycle = 0;
-    apply_motor();
+    apply_motor_locked();
+    xSemaphoreGive(s_rt01_output_mutex);
 }
 
 static void publish_key_clicked(void)
@@ -273,6 +333,9 @@ static void publish_key_clicked(void)
 static void key1_down(void *arg, void *usr)
 {
     (void)arg; (void)usr;
+    if (device_is_ota_output_locked()) {
+        return;
+    }
     s_suck_hold = true;
     apply_air();
     publish_key_clicked();
@@ -282,20 +345,29 @@ static void key1_up(void *arg, void *usr)
 {
     (void)arg; (void)usr;
     s_suck_hold = false;
+    if (device_is_ota_output_locked()) {
+        return;
+    }
     apply_air();
 }
 
 static void key2_down(void *arg, void *usr)
 {
     (void)arg; (void)usr;
+    // Never block the physical release path on the OTA gate: applying air
+    // while locked only opens the valve and keeps the pump off.
     device_update_property_int("deflate", 1);
     apply_air();
+    if (device_is_ota_output_locked()) {
+        return;
+    }
     publish_key_clicked();
 }
 
 static void key2_up(void *arg, void *usr)
 {
     (void)arg; (void)usr;
+    // Mirror key2_down so releasing the key while locked still closes the valve.
     device_update_property_int("deflate", 0);
     apply_air();
 }
@@ -303,6 +375,9 @@ static void key2_up(void *arg, void *usr)
 static void key3_click(void *arg, void *usr)
 {
     (void)arg; (void)usr;
+    if (device_is_ota_output_locked()) {
+        return;
+    }
     motor_cycle_next();
     publish_key_clicked();
 }
@@ -441,6 +516,7 @@ static void control_task(void *arg)
 void on_device_init(void)
 {
     ESP_LOGI(TAG, "on_device_init");
+    rt01_ensure_mutex();
     init_properties();
     init_gpio();
     init_pwm();
@@ -467,7 +543,10 @@ void on_set_property(char *property_name, cJSON *property_value, int msg_id)
         apply_air();
     } else if (strcmp(property_name, "target_pressure") == 0 ||
                strcmp(property_name, "min_pressure") == 0) {
-        clamp_pressures();
+        bool target_clamped = clamp_pressures();
+        if (target_clamped && strcmp(property_name, "min_pressure") == 0) {
+            device_update_property_float("target_pressure", target_pressure_property.value.float_value);
+        }
         apply_air();
     }
 }
@@ -485,17 +564,22 @@ void on_mqtt_msg_process(char *topic, cJSON *root)
 
 void on_device_safe_stop(void)
 {
+    rt01_ensure_mutex();
+    xSemaphoreTake(s_rt01_output_mutex, portMAX_DELAY);
     s_suck_hold = false;
     s_sine_mode = false;
     s_motor_cycle = 0;
     motor_property.value.int_value = 0;
-    deflate_property.value.int_value = 0;
     if (target_pressure_property.value.float_value < 0.0f) {
         target_pressure_property.value.float_value = 0.0f;
     }
-    apply_motor_output(0);
+    ledc_stop(MOTOR_MODE, MOTOR_CH_A, 0);
+    ledc_stop(MOTOR_MODE, MOTOR_CH_B, 0);
+    // Keep the valve following `deflate` so a physical KEY2 release that is
+    // already in progress stays open; control_task re-applies it every 50 ms.
     gpio_set_level(GPIO_PUM, 0);
-    gpio_set_level(GPIO_YV, 0);
+    gpio_set_level(GPIO_YV, deflate_property.value.int_value ? 1 : 0);
+    xSemaphoreGive(s_rt01_output_mutex);
 }
 
 void on_device_before_sleep(void)

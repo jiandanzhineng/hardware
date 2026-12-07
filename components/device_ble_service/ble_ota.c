@@ -59,6 +59,7 @@
 #define STATUS_OTA_END_ERR     0x13
 #define STATUS_SET_BOOT_ERR    0x14
 #define STATUS_FLASH_WRITE_ERR 0x15
+#define STATUS_DEVICE_MISMATCH 0x16
 #define STATUS_ABORTED         0xFE
 
 #define OTA_WIN_MIN         1024U
@@ -95,6 +96,7 @@ static TaskHandle_t s_ota_task = NULL;
 static ota_state_t s_state = OTA_STATE_IDLE;
 static ota_start_req_t s_start_req;
 static bool s_abort_requested = false;
+static bool s_emergency_abort_requested = false;
 static bool s_abort_send_ack = false;
 static bool s_sync_queued = false;
 static bool s_finish_queued = false;
@@ -127,6 +129,7 @@ static const esp_partition_t *s_update_part = NULL;
 static esp_ota_handle_t s_ota_handle = 0;
 static bool s_ota_active = false;
 static bool s_global_ota_locked = false;
+static bool s_output_locked = false;
 static mbedtls_sha256_context s_sha_ctx;
 static bool s_sha_active = false;
 static int64_t s_start_time_us = 0;
@@ -224,7 +227,7 @@ static void send_evt_ack(uint32_t conn_gen, uint8_t status, uint32_t wire_offset
     }
 }
 
-static void send_evt_done(uint8_t status, uint32_t total_device_ms, uint32_t flash_write_ms,
+static void send_evt_done(uint32_t conn_gen, uint8_t status, uint32_t total_device_ms, uint32_t flash_write_ms,
                           uint32_t min_free_heap, uint16_t drop_cnt,
                           uint8_t tx_phy, uint8_t rx_phy)
 {
@@ -242,7 +245,7 @@ static void send_evt_done(uint8_t status, uint32_t total_device_ms, uint32_t fla
         if (attempt > 0) {
             vTaskDelay(pdMS_TO_TICKS(50));
         }
-        err = device_ble_ota_send_notify(s_session_conn_gen, pkt, sizeof(pkt));
+        err = device_ble_ota_send_notify(conn_gen, pkt, sizeof(pkt));
         if (err == ESP_OK || err == ESP_ERR_INVALID_STATE) {
             break;
         }
@@ -330,6 +333,16 @@ static void restore_wifi_after_failure(void)
                 err = conn_err;
             }
         }
+        if (err == ESP_OK && !s_wifi_deinited && !s_wifi_stopped) {
+            // Wi-Fi was never stopped (e.g., smqtt_stop_and_wait timed out and returned BUSY).
+            // When STA remains associated, WIFI_EVENT_STA_CONNECTED will not re-fire, so
+            // explicitly restart MQTT here.
+            wifi_ap_record_t ap_info;
+            if (esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK) {
+                ESP_LOGI(TAG, "STA still associated after OTA failure; restarting MQTT");
+                mqtt_app_start();
+            }
+        }
     }
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Restore Wi-Fi after OTA: %s", esp_err_to_name(err));
@@ -353,9 +366,15 @@ static void release_global_ota_lock(void)
 
 static void return_to_idle(void)
 {
+    if (s_output_locked) {
+        device_safe_stop_outputs();
+        device_set_ota_output_lock(false);
+        s_output_locked = false;
+    }
     release_global_ota_lock();
     _lock_acquire(&s_ota_lock);
     s_abort_requested = false;
+    s_emergency_abort_requested = false;
     s_abort_send_ack = false;
     s_sync_queued = false;
     s_finish_queued = false;
@@ -395,25 +414,28 @@ static void handle_abort_cleanup(void)
 {
     _lock_acquire(&s_ota_lock);
     s_state = OTA_STATE_ABORTING;
+    uint32_t conn_gen = s_session_conn_gen;
+    uint32_t wire_processed = s_wire_processed;
+    uint32_t raw_written = s_raw_written;
     uint16_t drop_cnt = s_drop_cnt;
+    bool send_ack = s_abort_send_ack;
     _lock_release(&s_ota_lock);
 
     cleanup_session_resources();
+    if (s_output_locked) {
+        device_safe_stop_outputs();
+    }
     restore_wifi_after_failure();
-    release_global_ota_lock();
+    return_to_idle();
 
-    _lock_acquire(&s_ota_lock);
-    bool send_ack = s_abort_send_ack;
-    _lock_release(&s_ota_lock);
     if (send_ack) {
         ble_ota_link_info_t link;
         device_ble_ota_get_link_info(&link);
-        if (link.conn_gen == s_session_conn_gen) {
-            send_evt_ack(s_session_conn_gen, STATUS_ABORTED, s_wire_processed, s_raw_written,
+        if (link.conn_gen == conn_gen) {
+            send_evt_ack(conn_gen, STATUS_ABORTED, wire_processed, raw_written,
                          0, drop_cnt, link.conn_interval);
         }
     }
-    return_to_idle();
 }
 
 static uint8_t write_raw(const uint8_t *buf, size_t len)
@@ -532,15 +554,16 @@ static bool release_wifi_mqtt_for_ota(void)
     s_has_saved_sta_cfg = esp_wifi_get_config(WIFI_IF_STA, &s_saved_sta_cfg) == ESP_OK &&
                           s_saved_sta_cfg.sta.ssid[0] != '\0';
 
-    mqtt_app_stop();
-    esp_err_t stop_err = esp_wifi_stop();
-    s_wifi_stopped = stop_err == ESP_OK;
-
-    esp_err_t mqtt_err = smqtt_stop_and_wait(3000);
+    // Stop MQTT first while the Wi-Fi link is still up so live clients can disconnect cleanly
+    // and bounded DNS/connect waits finish before tearing down Wi-Fi.
+    esp_err_t mqtt_err = smqtt_stop_and_wait(5000);
     if (mqtt_err != ESP_OK) {
         ESP_LOGW(TAG, "MQTT did not stop for OTA: %s", esp_err_to_name(mqtt_err));
         return false;
     }
+
+    esp_err_t stop_err = esp_wifi_stop();
+    s_wifi_stopped = stop_err == ESP_OK;
     esp_err_t deinit_err = esp_wifi_deinit();
     s_wifi_deinited = deinit_err == ESP_OK;
     ESP_LOGI(TAG, "OTA transport teardown: mqtt=%s wifi_stop=%s wifi_deinit=%s heap=%u largest=%u",
@@ -585,16 +608,23 @@ static void fail_start(uint8_t status, uint32_t erase_ms)
         handle_abort_cleanup();
         return;
     }
+    _lock_acquire(&s_ota_lock);
+    uint32_t conn_gen = s_session_conn_gen;
+    _lock_release(&s_ota_lock);
+
     cleanup_session_resources();
+    if (s_output_locked) {
+        device_safe_stop_outputs();
+    }
     restore_wifi_after_failure();
-    release_global_ota_lock();
+    return_to_idle();
+
     ble_ota_link_info_t link;
     device_ble_ota_get_link_info(&link);
-    if (link.conn_gen == s_session_conn_gen) {
-        send_evt_ready(s_session_conn_gen, status, link.mtu, 0, link.tx_phy, link.rx_phy,
+    if (link.conn_gen == conn_gen) {
+        send_evt_ready(conn_gen, status, link.mtu, 0, link.tx_phy, link.rx_phy,
                        link.conn_interval, erase_ms, (uint32_t)esp_get_free_heap_size());
     }
-    return_to_idle();
 }
 
 static void handle_start(void)
@@ -633,6 +663,8 @@ static void handle_start(void)
         fail_start(STATUS_BUSY, 0);
         return;
     }
+    device_set_ota_output_lock(true);
+    s_output_locked = true;
     device_safe_stop_outputs();
     if (!release_wifi_mqtt_for_ota()) {
         fail_start(STATUS_BUSY, 0);
@@ -765,17 +797,20 @@ static void handle_flush(void)
 
     if (status != STATUS_OK) {
         _lock_acquire(&s_ota_lock);
+        uint32_t conn_gen = s_session_conn_gen;
         uint32_t wire_offset = s_wire_processed;
         uint32_t raw_written = s_raw_written;
         uint16_t drop_cnt = s_drop_cnt;
         _lock_release(&s_ota_lock);
 
         cleanup_session_resources();
+        if (s_output_locked) {
+            device_safe_stop_outputs();
+        }
         restore_wifi_after_failure();
-        release_global_ota_lock();
-        send_evt_ack(s_session_conn_gen, status, wire_offset, raw_written, flush_ms, drop_cnt,
-                     link.conn_interval);
         return_to_idle();
+        send_evt_ack(conn_gen, status, wire_offset, raw_written, flush_ms, drop_cnt,
+                     link.conn_interval);
         return;
     }
 
@@ -852,22 +887,23 @@ static void handle_finish(void)
         }
     }
     if (done_status == STATUS_OK) {
-        esp_app_desc_t app_desc;
-        esp_err_t err = esp_ota_get_partition_description(s_update_part, &app_desc);
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "Cannot read OTA image description: %s", esp_err_to_name(err));
-            done_status = STATUS_OTA_END_ERR;
-        } else if (strncmp(app_desc.project_name, "under_silicon", sizeof(app_desc.project_name)) != 0) {
-            ESP_LOGE(TAG, "Unexpected OTA project name: %.*s",
-                     (int)sizeof(app_desc.project_name), app_desc.project_name);
-            done_status = STATUS_OTA_END_ERR;
+        char found_sku[32] = {0};
+        esp_err_t sku_err = ota_verify_partition_sku(s_update_part, found_sku, sizeof(found_sku));
+        if (sku_err != ESP_OK) {
+            ESP_LOGE(TAG, "Reject OTA boot switch: SKU check failed (%s), expected=%s found=%s",
+                     esp_err_to_name(sku_err), DEVICE_TYPE_NAME,
+                     found_sku[0] ? found_sku : "<missing>");
+            done_status = (sku_err == ESP_ERR_INVALID_VERSION || sku_err == ESP_ERR_NOT_FOUND)
+                              ? STATUS_DEVICE_MISMATCH
+                              : STATUS_OTA_END_ERR;
         }
     }
 
-    // Once boot selection begins, an abort cannot undo a successful commit.
+    // Once boot selection begins, an abort cannot undo a successful commit
+    // except an emergency physical-safety abort.
     _lock_acquire(&s_ota_lock);
     bool timed_out = request_timeout_abort_locked();
-    bool aborted = s_abort_requested;
+    bool aborted = s_abort_requested || s_emergency_abort_requested;
     if (!aborted && done_status == STATUS_OK) {
         s_state = OTA_STATE_REBOOTING;
     }
@@ -884,6 +920,21 @@ static void handle_finish(void)
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "esp_ota_set_boot_partition failed: %s", esp_err_to_name(err));
             done_status = STATUS_SET_BOOT_ERR;
+        } else {
+            _lock_acquire(&s_ota_lock);
+            bool emg_abort = s_emergency_abort_requested;
+            _lock_release(&s_ota_lock);
+            if (emg_abort) {
+                ESP_LOGW(TAG, "BLE OTA aborted after set_boot by emergency safety request; reverting boot partition");
+                const esp_partition_t *running = esp_ota_get_running_partition();
+                if (running) {
+                    esp_err_t revert_err = esp_ota_set_boot_partition(running);
+                    if (revert_err != ESP_OK) {
+                        ESP_LOGE(TAG, "Failed to revert boot partition: %s", esp_err_to_name(revert_err));
+                    }
+                }
+                done_status = STATUS_ABORTED;
+            }
         }
     }
 
@@ -893,6 +944,7 @@ static void handle_finish(void)
     uint32_t flash_write_ms = (uint32_t)(s_flash_write_us / 1000ULL);
     uint32_t min_free_heap = s_min_free_heap;
     _lock_acquire(&s_ota_lock);
+    uint32_t conn_gen = s_session_conn_gen;
     uint16_t drop_cnt = s_drop_cnt;
     _lock_release(&s_ota_lock);
 
@@ -902,8 +954,11 @@ static void handle_finish(void)
     // Release the OTA handle and buffers before notifying the peer.
     cleanup_session_resources();
     if (done_status != STATUS_OK) {
+        if (s_output_locked) {
+            device_safe_stop_outputs();
+        }
         restore_wifi_after_failure();
-        release_global_ota_lock();
+        return_to_idle();
     }
 
     ESP_LOGI(TAG, "OTA DONE: status=0x%02x total=%ums flash=%ums min_heap=%u drops=%u phy=%u/%u",
@@ -911,14 +966,34 @@ static void handle_finish(void)
              (unsigned)min_free_heap, (unsigned)drop_cnt,
              (unsigned)link.tx_phy, (unsigned)link.rx_phy);
 
-    send_evt_done(done_status, total_device_ms, flash_write_ms, min_free_heap,
+    send_evt_done(conn_gen, done_status, total_device_ms, flash_write_ms, min_free_heap,
                   drop_cnt, link.tx_phy, link.rx_phy);
 
     if (done_status == STATUS_OK) {
-        vTaskDelay(pdMS_TO_TICKS(500));
+        for (int i = 0; i < 5; i++) {
+            vTaskDelay(pdMS_TO_TICKS(100));
+            _lock_acquire(&s_ota_lock);
+            bool emg_abort = s_emergency_abort_requested;
+            _lock_release(&s_ota_lock);
+            if (emg_abort) {
+                ESP_LOGW(TAG, "BLE OTA reboot cancelled by emergency safety request; reverting boot partition");
+                const esp_partition_t *running = esp_ota_get_running_partition();
+                if (running) {
+                    esp_err_t revert_err = esp_ota_set_boot_partition(running);
+                    if (revert_err != ESP_OK) {
+                        ESP_LOGE(TAG, "Failed to revert boot partition: %s", esp_err_to_name(revert_err));
+                    }
+                }
+                if (s_output_locked) {
+                    device_safe_stop_outputs();
+                }
+                restore_wifi_after_failure();
+                return_to_idle();
+                return;
+            }
+        }
         esp_restart();
     }
-    return_to_idle();
 }
 
 static void ble_ota_task(void *arg)
@@ -992,6 +1067,9 @@ static void handle_start_command(const uint8_t *data, uint32_t conn_gen)
             status = STATUS_BUSY;
         } else {
             s_start_req = req;
+            s_abort_requested = false;
+            s_emergency_abort_requested = false;
+            s_abort_send_ack = false;
             s_wire_processed = s_raw_written = 0;
             s_drop_cnt = 0;
             s_session_conn_gen = conn_gen;
@@ -1155,4 +1233,25 @@ void ble_ota_on_disconnect(uint32_t conn_gen)
         wake_worker_locked();
     }
     _lock_release(&s_ota_lock);
+}
+
+void ble_ota_request_emergency_abort(void)
+{
+    bool requested = false;
+    _lock_acquire(&s_ota_lock);
+    if (s_state != OTA_STATE_IDLE) {
+        if (!s_emergency_abort_requested) {
+            s_emergency_abort_requested = true;
+            requested = true;
+        }
+        if (s_state != OTA_STATE_REBOOTING && !s_abort_requested) {
+            s_abort_requested = true;
+            s_abort_send_ack = true;
+            wake_worker_locked();
+        }
+    }
+    _lock_release(&s_ota_lock);
+    if (requested) {
+        ESP_LOGW(TAG, "Emergency safety abort requested for active BLE OTA");
+    }
 }

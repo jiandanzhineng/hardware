@@ -4,6 +4,8 @@
 #include "driver/gpio.h"
 #include "driver/ledc.h"
 #include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "device_common.h"
 #include "base_device.h"
 #include "cJSON.h"
@@ -99,27 +101,147 @@ void on_action(cJSON *root){
 
 }
 
-void control_ledc(ledc_channel_t channel, uint32_t duty)
-{
-    ESP_LOGI(TAG, "control_ledc CHANNEL: %d DUTY: %ld", channel, duty);
-    uint32_t target;
-    if(duty<2) target=0;
-    else if(duty>254) target=8191;
-    else target = duty * 32;
+#define TD01_FADE_STEP_INTERVAL_US (20000)  // 20ms per software fade step
+#define TD01_FADE_STEPS            (40)     // ~800ms smooth transition
 
-    if(target==0){
-        ESP_ERROR_CHECK(ledc_set_duty(LEDC_MODE, channel, 0));
-        ESP_ERROR_CHECK(ledc_update_duty(LEDC_MODE, channel));
+static StaticSemaphore_t s_td01_mutex_buf;
+static SemaphoreHandle_t s_td01_mutex = NULL;
+static esp_timer_handle_t s_td01_fade_timer = NULL;
+static ledc_channel_t s_td01_channel = LEDC_CHANNEL_1;
+static uint32_t s_td01_cur_duty = 0;
+static uint32_t s_td01_target_duty = 0;
+static uint32_t s_td01_step_duty = 0;
+
+static void td01_ensure_mutex(void)
+{
+    if (!s_td01_mutex) {
+        s_td01_mutex = xSemaphoreCreateMutexStatic(&s_td01_mutex_buf);
+    }
+}
+
+static void td01_fade_timer_cb(void *arg)
+{
+    (void)arg;
+    td01_ensure_mutex();
+    xSemaphoreTake(s_td01_mutex, portMAX_DELAY);
+
+    if (device_is_ota_output_locked()) {
+        if (s_td01_fade_timer) {
+            (void)esp_timer_stop(s_td01_fade_timer);
+        }
+        s_td01_cur_duty = 0;
+        s_td01_target_duty = 0;
+        s_td01_step_duty = 0;
+        (void)ledc_stop(LEDC_MODE, s_td01_channel, 0);
+        xSemaphoreGive(s_td01_mutex);
         return;
     }
 
-    ESP_ERROR_CHECK(ledc_set_fade_with_time(LEDC_MODE, channel, target, 800));
-    ESP_ERROR_CHECK(ledc_fade_start(LEDC_MODE, channel, LEDC_FADE_NO_WAIT));
+    if (s_td01_cur_duty == s_td01_target_duty) {
+        if (s_td01_fade_timer) {
+            (void)esp_timer_stop(s_td01_fade_timer);
+        }
+        xSemaphoreGive(s_td01_mutex);
+        return;
+    }
+
+    uint32_t step = s_td01_step_duty > 0 ? s_td01_step_duty : 1;
+    if (s_td01_cur_duty < s_td01_target_duty) {
+        uint32_t rem = s_td01_target_duty - s_td01_cur_duty;
+        s_td01_cur_duty += (rem <= step) ? rem : step;
+    } else {
+        uint32_t rem = s_td01_cur_duty - s_td01_target_duty;
+        s_td01_cur_duty -= (rem <= step) ? rem : step;
+    }
+
+    (void)ledc_set_duty(LEDC_MODE, s_td01_channel, s_td01_cur_duty);
+    (void)ledc_update_duty(LEDC_MODE, s_td01_channel);
+
+    if (s_td01_cur_duty == s_td01_target_duty && s_td01_fade_timer) {
+        (void)esp_timer_stop(s_td01_fade_timer);
+    }
+
+    xSemaphoreGive(s_td01_mutex);
+}
+
+void control_ledc(ledc_channel_t channel, uint32_t duty)
+{
+    td01_ensure_mutex();
+    xSemaphoreTake(s_td01_mutex, portMAX_DELAY);
+
+    s_td01_channel = channel;
+    if (device_is_ota_output_locked()) {
+        if (s_td01_fade_timer) {
+            (void)esp_timer_stop(s_td01_fade_timer);
+        }
+        s_td01_cur_duty = 0;
+        s_td01_target_duty = 0;
+        s_td01_step_duty = 0;
+        (void)ledc_stop(LEDC_MODE, channel, 0);
+        xSemaphoreGive(s_td01_mutex);
+        return;
+    }
+
+    ESP_LOGI(TAG, "control_ledc CHANNEL: %d DUTY: %ld", channel, duty);
+    uint32_t target;
+    if (duty < 2) target = 0;
+    else if (duty > 254) target = 8191;
+    else target = duty * 32;
+
+    if (s_td01_fade_timer) {
+        (void)esp_timer_stop(s_td01_fade_timer);
+    }
+
+    if (target == 0 || target == s_td01_cur_duty || !s_td01_fade_timer) {
+        s_td01_cur_duty = target;
+        s_td01_target_duty = target;
+        s_td01_step_duty = 0;
+        (void)ledc_set_duty(LEDC_MODE, channel, target);
+        (void)ledc_update_duty(LEDC_MODE, channel);
+        xSemaphoreGive(s_td01_mutex);
+        return;
+    }
+
+    uint32_t delta = (target > s_td01_cur_duty) ? (target - s_td01_cur_duty) : (s_td01_cur_duty - target);
+    uint32_t step = (delta + TD01_FADE_STEPS - 1) / TD01_FADE_STEPS;
+    if (step == 0) {
+        step = 1;
+    }
+    s_td01_target_duty = target;
+    s_td01_step_duty = step;
+    if (esp_timer_start_periodic(s_td01_fade_timer, TD01_FADE_STEP_INTERVAL_US) != ESP_OK) {
+        s_td01_cur_duty = target;
+        s_td01_step_duty = 0;
+        (void)ledc_set_duty(LEDC_MODE, channel, target);
+        (void)ledc_update_duty(LEDC_MODE, channel);
+    }
+
+    xSemaphoreGive(s_td01_mutex);
+}
+
+void on_device_safe_stop(void)
+{
+    td01_ensure_mutex();
+    xSemaphoreTake(s_td01_mutex, portMAX_DELAY);
+
+    power_property.value.int_value = 0;
+    if (s_td01_fade_timer) {
+        (void)esp_timer_stop(s_td01_fade_timer);
+    }
+    s_td01_cur_duty = 0;
+    s_td01_target_duty = 0;
+    s_td01_step_duty = 0;
+    (void)ledc_set_duty(LEDC_MODE, LEDC_CHANNEL_1, 0);
+    (void)ledc_update_duty(LEDC_MODE, LEDC_CHANNEL_1);
+    (void)ledc_stop(LEDC_MODE, LEDC_CHANNEL_1, 0);
+
+    xSemaphoreGive(s_td01_mutex);
 }
 
 void dimmable_plug_pwm_init(void)
 {
     ESP_LOGI(TAG, "dimmable_plug_pwm_init");
+    td01_ensure_mutex();
     // Prepare and then apply the LEDC PWM timer configuration
     ledc_timer_config_t ledc_timer = {
         .speed_mode       = LEDC_MODE,
@@ -144,7 +266,21 @@ void dimmable_plug_pwm_init(void)
 
     ESP_ERROR_CHECK(ledc_set_duty(LEDC_MODE, LEDC_CHANNEL_1, 0));
     ESP_ERROR_CHECK(ledc_update_duty(LEDC_MODE, LEDC_CHANNEL_1));
-    ESP_ERROR_CHECK(ledc_fade_func_install(0));
+
+    // Use a software step timer instead of ledc_fade_func_install()/ledc_fade_stop()
+    // to avoid the ESP-IDF v5.2.3 ledc_fade_stop() FSM race assertion panic.
+    if (!s_td01_fade_timer) {
+        const esp_timer_create_args_t timer_args = {
+            .callback = td01_fade_timer_cb,
+            .name = "td01_fade",
+            .dispatch_method = ESP_TIMER_TASK,
+            .skip_unhandled_events = true,
+        };
+        esp_err_t err = esp_timer_create(&timer_args, &s_td01_fade_timer);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to create TD01 fade timer: %s", esp_err_to_name(err));
+        }
+    }
 }
 
 void on_device_before_sleep(void){
