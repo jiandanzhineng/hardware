@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <inttypes.h>
+#include <math.h>
 
 #include "sdkconfig.h"
 #include "base_device.h"
@@ -18,6 +19,7 @@
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 #if !CONFIG_GPTIMER_ISR_IRAM_SAFE || !CONFIG_GPIO_CTRL_FUNC_IN_IRAM || !CONFIG_GPTIMER_CTRL_FUNC_IN_IRAM
@@ -45,9 +47,13 @@ static const char *TAG = "SK02";
 #define SK02_DEBOUNCE_US        30000LL      /* 30ms key debounce */
 #define SK02_POWEROFF_HOLD_US   3000000LL    /* K5 hold >= 3s to power off */
 #define SK02_POLL_PERIOD_MS     20U
+#define SK02_LOCK_TTL_DEFAULT_S 600          /* Default 10 min lock lease */
+#define SK02_LOCK_TTL_MAX_S     86400        /* Max 24 h lock lease */
+#define SK02_LOCK_TTL_CHECK_US  5000000LL    /* Check lock lease every 5s */
 
 /* Properties */
 device_property_t open_property;
+device_property_t lock_ttl_property;
 device_property_t button0_property;
 device_property_t button1_property;
 extern device_property_t device_type_property;
@@ -61,6 +67,7 @@ device_property_t *device_properties[] = {
     &button1_property,
     &sleep_time_property,
     &battery_property,
+    &lock_ttl_property,
 };
 DEVICE_PROPERTIES_NUM_DEFINE(device_properties);
 
@@ -77,6 +84,12 @@ static adc_oneshot_unit_handle_t s_adc_handle = NULL;
 static adc_cali_handle_t s_adc_cali = NULL;
 static bool s_adc_ready = false;
 static bool s_shutdown_requested = false;
+
+/* Lock lease (auto-unlock countdown while open == 0) */
+static SemaphoreHandle_t s_ttl_mutex = NULL;
+static bool s_ctrl_task_ready = false;
+static int64_t s_lock_deadline_us = 0;
+static int s_lock_last_ttl_s = SK02_LOCK_TTL_DEFAULT_S;
 
 typedef struct {
     bool stable;
@@ -334,6 +347,56 @@ static void sk02_handle_button_event(int idx, bool pressed)
     }
 }
 
+static int sk02_calc_remain_ttl_locked(int64_t now_us)
+{
+    if (open_property.value.int_value != 0 || s_lock_deadline_us <= 0) {
+        return 0;
+    }
+    int64_t remain_us = s_lock_deadline_us - now_us;
+    if (remain_us <= 0) {
+        return 0;
+    }
+    int remain_s = (int)((remain_us + 999999LL) / 1000000LL);
+    return (remain_s < 1) ? 1 : remain_s;
+}
+
+static void sk02_check_lock_ttl(int64_t now_us)
+{
+    bool expired = false;
+
+    if (s_ttl_mutex) {
+        xSemaphoreTake(s_ttl_mutex, portMAX_DELAY);
+    }
+    if (open_property.value.int_value == 0 && s_lock_deadline_us > 0) {
+        if (now_us >= s_lock_deadline_us) {
+            s_lock_deadline_us = 0;
+            s_lock_last_ttl_s = SK02_LOCK_TTL_DEFAULT_S;
+            device_update_property_int("open", 1);
+            device_update_property_int("lock_ttl", 0);
+            expired = true;
+        } else {
+            int remain_s = sk02_calc_remain_ttl_locked(now_us);
+            if (remain_s != lock_ttl_property.value.int_value) {
+                device_update_property_int("lock_ttl", remain_s);
+            }
+        }
+    } else if (open_property.value.int_value != 0) {
+        s_lock_deadline_us = 0;
+        if (lock_ttl_property.value.int_value != 0) {
+            device_update_property_int("lock_ttl", 0);
+        }
+    }
+    if (s_ttl_mutex) {
+        xSemaphoreGive(s_ttl_mutex);
+    }
+
+    if (expired) {
+        ESP_LOGI(TAG, "Lock lease expired: switching to unlocked (open=1, no pulse)");
+        get_property("open", 0);
+        get_property("lock_ttl", 0);
+    }
+}
+
 static void sk02_control_task(void *arg)
 {
     (void)arg;
@@ -343,11 +406,17 @@ static void sk02_control_task(void *arg)
     bool power_key_released = false;
     bool power_locked_logged = false;
     int64_t power_pressed_us = 0;
+    int64_t last_ttl_check_us = esp_timer_get_time();
 
     while (1) {
         int64_t now = esp_timer_get_time();
 
         if (!s_shutdown_requested) {
+            if ((now - last_ttl_check_us) >= SK02_LOCK_TTL_CHECK_US) {
+                last_ttl_check_us = now;
+                sk02_check_lock_ttl(now);
+            }
+
             /* K3 (button0) & K4 (button1), active LOW */
             bool k3_pressed = (gpio_get_level(SK02_KEY1_GPIO) == 0);
             bool k4_pressed = (gpio_get_level(SK02_KEY2_GPIO) == 0);
@@ -403,11 +472,102 @@ void on_set_property(char *property_name, cJSON *property_value, int msg_id)
 {
     (void)msg_id;
     ESP_LOGI(TAG, "on_set_property property_name:%s", property_name);
+    int64_t now = esp_timer_get_time();
+
     if (strcmp(property_name, "open") == 0) {
         int unlocked = (property_value->valueint != 0) ? 1 : 0;
-        open_property.value.int_value = unlocked;
-        if (unlocked) {
+        int active_ttl = 0;
+        bool lock_rejected = false;
+
+        if (s_ttl_mutex) {
+            xSemaphoreTake(s_ttl_mutex, portMAX_DELAY);
+        }
+        if (!unlocked && !s_ctrl_task_ready) {
+            s_lock_deadline_us = 0;
+            device_update_property_int("open", 1);
+            device_update_property_int("lock_ttl", 0);
+            lock_rejected = true;
+        } else if (unlocked) {
+            s_lock_deadline_us = 0;
+            s_lock_last_ttl_s = SK02_LOCK_TTL_DEFAULT_S;
+            open_property.value.int_value = 1;
+            device_update_property_int("lock_ttl", 0);
+        } else {
+            active_ttl = (s_lock_last_ttl_s > 0) ? s_lock_last_ttl_s : SK02_LOCK_TTL_DEFAULT_S;
+            s_lock_deadline_us = now + (int64_t)active_ttl * 1000000LL;
+            open_property.value.int_value = 0;
+            device_update_property_int("lock_ttl", active_ttl);
+        }
+        if (s_ttl_mutex) {
+            xSemaphoreGive(s_ttl_mutex);
+        }
+
+        if (lock_rejected) {
+            ESP_LOGE(TAG, "Refusing lock (open=0): control task not running");
+            get_property("open", 0);
+            get_property("lock_ttl", 0);
+        } else if (unlocked) {
             sk02_lock_pulse(SK02_UNLOCK_PULSE_MS, "set_open");
+        } else {
+            ESP_LOGI(TAG, "Locked (open=0) with lease %ds", active_ttl);
+        }
+    } else if (strcmp(property_name, "lock_ttl") == 0) {
+        double raw_val = property_value->valuedouble;
+        bool invalid = (!isfinite(raw_val) || raw_val < 0.0 ||
+                        raw_val > (double)SK02_LOCK_TTL_MAX_S ||
+                        fabs(raw_val - floor(raw_val)) > 1e-6);
+        if (invalid) {
+            if (s_ttl_mutex) {
+                xSemaphoreTake(s_ttl_mutex, portMAX_DELAY);
+            }
+            int current_remain = sk02_calc_remain_ttl_locked(now);
+            device_update_property_int("lock_ttl", current_remain);
+            if (s_ttl_mutex) {
+                xSemaphoreGive(s_ttl_mutex);
+            }
+            ESP_LOGW(TAG, "Ignoring invalid lock_ttl value: %f", raw_val);
+            return;
+        }
+
+        int ttl = (int)raw_val;
+        bool unlocked_by_zero = false;
+        bool is_locked = false;
+
+        if (s_ttl_mutex) {
+            xSemaphoreTake(s_ttl_mutex, portMAX_DELAY);
+        }
+        is_locked = (open_property.value.int_value == 0);
+        if (ttl > 0) {
+            s_lock_last_ttl_s = ttl;
+            if (is_locked) {
+                s_lock_deadline_us = now + (int64_t)ttl * 1000000LL;
+                lock_ttl_property.value.int_value = ttl;
+            } else {
+                s_lock_deadline_us = 0;
+                lock_ttl_property.value.int_value = 0;
+            }
+        } else {
+            s_lock_deadline_us = 0;
+            s_lock_last_ttl_s = SK02_LOCK_TTL_DEFAULT_S;
+            lock_ttl_property.value.int_value = 0;
+            if (is_locked) {
+                device_update_property_int("open", 1);
+                device_update_property_int("lock_ttl", 0);
+                unlocked_by_zero = true;
+            }
+        }
+        if (s_ttl_mutex) {
+            xSemaphoreGive(s_ttl_mutex);
+        }
+
+        if (unlocked_by_zero) {
+            ESP_LOGI(TAG, "lock_ttl=0 while locked: switching to unlocked (open=1, no pulse)");
+            get_property("open", 0);
+            get_property("lock_ttl", 0);
+        } else if (ttl > 0 && is_locked) {
+            ESP_LOGI(TAG, "Lock lease refreshed: %ds", ttl);
+        } else if (ttl > 0) {
+            ESP_LOGI(TAG, "Lock lease preconfigured for next lock: %ds", ttl);
         }
     }
 }
@@ -440,6 +600,14 @@ void on_device_init(void)
     open_property.value_type = PROPERTY_TYPE_INT;
     open_property.value.int_value = 1;  /* 开机默认未锁定 */
 
+    lock_ttl_property.readable = true;
+    lock_ttl_property.writeable = true;
+    lock_ttl_property.min = 0;
+    lock_ttl_property.max = SK02_LOCK_TTL_MAX_S;
+    strlcpy(lock_ttl_property.name, "lock_ttl", sizeof(lock_ttl_property.name));
+    lock_ttl_property.value_type = PROPERTY_TYPE_INT;
+    lock_ttl_property.value.int_value = 0;
+
     button0_property.readable = true;
     button0_property.writeable = false;
     button0_property.min = 0;
@@ -468,20 +636,38 @@ void on_device_init(void)
 
     sk02_power_key_adc_init();
 
-    if (xTaskCreate(sk02_control_task, "sk02_ctrl", 3072, NULL, 6, NULL) != pdPASS) {
+    s_ttl_mutex = xSemaphoreCreateMutex();
+    if (s_ttl_mutex == NULL) {
+        ESP_LOGE(TAG, "Failed to create lock TTL mutex");
+    }
+
+    if (s_ttl_mutex != NULL &&
+        xTaskCreate(sk02_control_task, "sk02_ctrl", 3072, NULL, 6, NULL) == pdPASS) {
+        s_ctrl_task_ready = true;
+    } else {
+        s_ctrl_task_ready = false;
         ESP_LOGE(TAG, "Failed to create sk02_ctrl task");
     }
 }
 
 esp_err_t on_device_first_ready(void)
 {
-    return ESP_OK;
+    return s_ctrl_task_ready ? ESP_OK : ESP_ERR_NO_MEM;
 }
 
 void on_device_before_sleep(void)
 {
     ESP_LOGI(TAG, "Sleep timeout: stopping Wi-Fi and switching to unlocked offline mode (open=1)");
+    if (s_ttl_mutex) {
+        xSemaphoreTake(s_ttl_mutex, portMAX_DELAY);
+    }
+    s_lock_deadline_us = 0;
+    s_lock_last_ttl_s = SK02_LOCK_TTL_DEFAULT_S;
     device_update_property_int("open", 1);
+    device_update_property_int("lock_ttl", 0);
+    if (s_ttl_mutex) {
+        xSemaphoreGive(s_ttl_mutex);
+    }
 
     esp_err_t err = esp_wifi_stop();
     if (err != ESP_OK && err != ESP_ERR_WIFI_NOT_INIT && err != ESP_ERR_WIFI_NOT_STARTED) {
