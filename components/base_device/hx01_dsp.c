@@ -11,7 +11,10 @@
 
 #define HX01_EMA_ALPHA          0.45f
 #define HX01_INTENSITY_ALPHA    0.50f
-#define HX01_DEBOUNCE_FRAMES    3       /* 3 帧 × 25ms = 75ms */
+#define HX01_START_FRAMES       3
+#define HX01_REVERSAL_FRAMES    5
+#define HX01_INHALE_SCORE       8
+#define HX01_EVENT_FRAMES       40
 #define HX01_DEFAULT_NOISE_RMS  245.0f
 #define HX01_MIN_NOISE_RMS      40.0f
 #define HX01_MAX_NOISE_RMS      1200.0f
@@ -217,6 +220,43 @@ static void extract_base_feature(const uint16_t *win, float dc, float *out_feat,
     out_feat[34] = flat;
 }
 
+static void track_phase(hx01_dsp_ctx_t *ctx, int prediction, bool inhale)
+{
+    if (prediction == HX01_BREATH_EXHALE) {
+        ctx->inhale_score = 0;
+    } else if (inhale) {
+        ctx->inhale_score = ctx->inhale_score + 2 < HX01_INHALE_SCORE
+                            ? ctx->inhale_score + 2 : HX01_INHALE_SCORE;
+    } else if (ctx->inhale_score > 0) {
+        ctx->inhale_score--;
+    }
+    if (prediction == ctx->stable_state) {
+        if (prediction == HX01_BREATH_INHALE && inhale && ctx->inhale_frames < HX01_EVENT_FRAMES) {
+            ctx->inhale_frames++;
+        }
+        ctx->cand_state = prediction;
+        ctx->cand_count = 0;
+        return;
+    }
+    if (prediction != ctx->cand_state) {
+        ctx->cand_state = prediction;
+        ctx->cand_count = 0;
+    }
+    int required = HX01_START_FRAMES;
+    if (prediction == HX01_BREATH_INHALE) {
+        if (ctx->stable_state == HX01_BREATH_EXHALE) required = HX01_REVERSAL_FRAMES;
+        else if (inhale && ctx->inhale_score >= HX01_INHALE_SCORE) required = 1;
+    } else if (prediction == HX01_BREATH_NONE && ctx->stable_state == HX01_BREATH_INHALE) {
+        required += ctx->inhale_frames / 6;
+    }
+    if (++ctx->cand_count < required) return;
+
+    ctx->stable_state = prediction;
+    ctx->cand_count = 0;
+    ctx->inhale_frames = 0;
+    ctx->inhale_score = 0;
+}
+
 static void process_one_frame(hx01_dsp_ctx_t *ctx, hx01_dsp_result_t *out)
 {
     memset(out, 0, sizeof(*out));
@@ -236,6 +276,8 @@ static void process_one_frame(hx01_dsp_ctx_t *ctx, hx01_dsp_result_t *out)
 
     /* 若正在执行环境底噪校准，只需计算 RMS 与 DC，跳过 FFT */
     if (ctx->cal_active) {
+        out->state_changed = ctx->calibration_stopped_event;
+        ctx->calibration_stopped_event = false;
         int32_t dc_q4 = (int32_t)(ctx->dc_est * 16.0f + 0.5f);
         int64_t sum_sq_q8 = 0;
         for (int i = 0; i < HX01_WIN_SAMPLES; i++) {
@@ -332,28 +374,15 @@ static void process_one_frame(hx01_dsp_ctx_t *ctx, hx01_dsp_result_t *out)
         ctx->prob_ema[c] = HX01_EMA_ALPHA * probs[c] + (1.0f - HX01_EMA_ALPHA) * ctx->prob_ema[c];
     }
 
-    int pred = 0;
-    if (ctx->prob_ema[1] > ctx->prob_ema[pred]) pred = 1;
-    if (ctx->prob_ema[2] > ctx->prob_ema[pred]) pred = 2;
-
-    /* 连续 3 帧（75ms）防抖状态机 */
-    if (pred == ctx->stable_state) {
-        ctx->cand_state = pred;
-        ctx->cand_count = 0;
-    } else if (pred == ctx->cand_state) {
-        ctx->cand_count++;
-        if (ctx->cand_count >= HX01_DEBOUNCE_FRAMES) {
-            ctx->stable_state = pred;
-            ctx->cand_count = 0;
-            out->state_changed = true;
-        }
-    } else {
-        ctx->cand_state = pred;
-        ctx->cand_count = 1;
-    }
+    int previous = ctx->stable_state;
+    float ratio = rms / ctx->noise_rms;
+    int pred = HX01_BREATH_NONE;
+    if (ctx->prob_ema[1] > ctx->prob_ema[pred]) pred = HX01_BREATH_EXHALE;
+    if (ctx->prob_ema[2] > ctx->prob_ema[pred]) pred = HX01_BREATH_INHALE;
+    track_phase(ctx, pred, probs[HX01_BREATH_INHALE] >= 0.55f && ratio > 1.25f);
+    out->state_changed = previous != ctx->stable_state;
 
     /* 归一化气流强度 0-100（相对底噪对数映射） */
-    float ratio = rms / fmaxf(ctx->noise_rms, 30.0f);
     float raw_intensity = 0.0f;
     if (ratio > 1.25f) {
         /* ratio=1.25 -> 0, ratio=6.5 -> 100 */
@@ -397,6 +426,9 @@ void hx01_dsp_set_sensitivity(hx01_dsp_ctx_t *ctx, int sensitivity)
 void hx01_dsp_start_calibration(hx01_dsp_ctx_t *ctx, int frames)
 {
     if (frames <= 0) frames = 80;
+    bool active = ctx->stable_state != HX01_BREATH_NONE || ctx->calibration_stopped_event;
+    hx01_dsp_init(ctx, ctx->noise_rms, ctx->sensitivity);
+    ctx->calibration_stopped_event = active;
     ctx->cal_active       = true;
     ctx->cal_frames_left  = frames;
     ctx->cal_frames_total = frames;

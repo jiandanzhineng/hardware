@@ -45,6 +45,9 @@ typedef struct {
     int   cand_state;
     int   cand_count;
     float intensity_ema;
+    uint8_t inhale_score;
+    uint8_t inhale_frames;
+    bool  calibration_stopped_event;
 
     /* 底噪校准状态 */
     bool  cal_active;

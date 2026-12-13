@@ -309,6 +309,7 @@ static void hx01_audio_task(void *arg)
              s_dsp.noise_rms, s_dsp.sensitivity);
 
     int64_t dsp_us_sum = 0;
+    int64_t dsp_us_peak = 0;
     uint32_t dsp_frames = 0;
 
     while (s_running) {
@@ -329,9 +330,10 @@ static void hx01_audio_task(void *arg)
             audio_adc_stop();
             measure_battery_once();
             if (dsp_frames > 0) {
-                ESP_LOGI(TAG, "DSP perf: avg=%lldus/frame (%lu frames)",
-                         dsp_us_sum / (int64_t)dsp_frames, (unsigned long)dsp_frames);
+                ESP_LOGI(TAG, "DSP perf: avg=%lldus/frame peak=%lldus (%lu frames)",
+                         dsp_us_sum / (int64_t)dsp_frames, dsp_us_peak, (unsigned long)dsp_frames);
                 dsp_us_sum = 0;
+                dsp_us_peak = 0;
                 dsp_frames = 0;
             }
             if (s_running && audio_adc_start() != ESP_OK) {
@@ -366,7 +368,9 @@ static void hx01_audio_task(void *arg)
         hx01_dsp_result_t res;
         int64_t t0 = esp_timer_get_time();
         if (hx01_dsp_feed(&s_dsp, pcm_buf, n, &res)) {
-            dsp_us_sum += (esp_timer_get_time() - t0);
+            int64_t elapsed_us = esp_timer_get_time() - t0;
+            dsp_us_sum += elapsed_us;
+            if (elapsed_us > dsp_us_peak) dsp_us_peak = elapsed_us;
             dsp_frames++;
             portENTER_CRITICAL(&s_state_mux);
             s_shared_state = res.breath_state;
