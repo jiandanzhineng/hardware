@@ -13,7 +13,7 @@
 #define HX01_INTENSITY_ALPHA    0.50f
 #define HX01_START_FRAMES       3
 #define HX01_REVERSAL_FRAMES    5
-#define HX01_INHALE_SCORE       8
+#define HX01_INHALE_SCORE       10
 #define HX01_EVENT_FRAMES       20
 #define HX01_RELEASE_FRAMES     9
 #define HX01_DEFAULT_NOISE_RMS  245.0f
@@ -223,13 +223,23 @@ static void extract_base_feature(const uint16_t *win, float dc, float *out_feat,
 
 static void track_phase(hx01_dsp_ctx_t *ctx, int prediction, bool inhale)
 {
-    if (prediction == HX01_BREATH_EXHALE) {
-        ctx->inhale_score = 0;
-    } else if (inhale) {
-        ctx->inhale_score = ctx->inhale_score + 2 < HX01_INHALE_SCORE
-                            ? ctx->inhale_score + 2 : HX01_INHALE_SCORE;
-    } else if (ctx->inhale_score > 0) {
-        ctx->inhale_score--;
+    if (ctx->stable_state == HX01_BREATH_NONE) {
+        if (prediction == HX01_BREATH_INHALE && inhale) {
+            ctx->inhale_score++;
+            if (ctx->inhale_score >= HX01_INHALE_SCORE) {
+                ctx->stable_state = HX01_BREATH_INHALE;
+                ctx->inhale_frames = HX01_INHALE_SCORE;
+                ctx->inhale_score = 0;
+            }
+        } else if (prediction == HX01_BREATH_EXHALE || ctx->inhale_score <= 2) {
+            ctx->inhale_score = 0;
+        } else {
+            ctx->inhale_score -= 2;
+        }
+        if (prediction == HX01_BREATH_INHALE) {
+            ctx->cand_count = 0;
+            return;
+        }
     }
     if (prediction == ctx->stable_state) {
         if (prediction == HX01_BREATH_INHALE && ctx->inhale_frames < HX01_EVENT_FRAMES) {
@@ -245,8 +255,7 @@ static void track_phase(hx01_dsp_ctx_t *ctx, int prediction, bool inhale)
     }
     int required = HX01_START_FRAMES;
     if (prediction == HX01_BREATH_INHALE) {
-        if (ctx->stable_state == HX01_BREATH_EXHALE) required = HX01_REVERSAL_FRAMES;
-        else if (inhale && ctx->inhale_score >= HX01_INHALE_SCORE) required = 1;
+        required = HX01_REVERSAL_FRAMES;
     } else if (prediction == HX01_BREATH_NONE && ctx->inhale_frames >= HX01_EVENT_FRAMES) {
         required = HX01_RELEASE_FRAMES;
     }

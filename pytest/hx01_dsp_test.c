@@ -13,21 +13,29 @@ static void test_inhale(void)
 {
     hx01_dsp_ctx_t ctx;
     hx01_dsp_init(&ctx, 120, 100);
-    repeat(&ctx, HX01_BREATH_INHALE, 2);
+    repeat(&ctx, HX01_BREATH_INHALE, 9);
     assert(ctx.stable_state == HX01_BREATH_NONE);
     repeat(&ctx, HX01_BREATH_NONE, 20);
     assert(ctx.inhale_score == 0);
-    for (int pulse = 0; pulse < 2; pulse++) {
-        repeat(&ctx, HX01_BREATH_INHALE, 2);
-        repeat(&ctx, HX01_BREATH_NONE, 1);
+    for (int pulse = 0; pulse < 12; pulse++) {
+        repeat(&ctx, HX01_BREATH_INHALE, 6);
+        assert(ctx.stable_state == HX01_BREATH_NONE);
+        repeat(&ctx, HX01_BREATH_NONE, 3);
     }
+    for (int frame = 0; frame < 30; frame++) {
+        track_phase(&ctx, HX01_BREATH_INHALE, false);
+    }
+    assert(ctx.stable_state == HX01_BREATH_NONE);
+    repeat(&ctx, HX01_BREATH_INHALE, 7);
+    repeat(&ctx, HX01_BREATH_NONE, 1);
+    repeat(&ctx, HX01_BREATH_INHALE, 4);
     assert(ctx.stable_state == HX01_BREATH_NONE);
     repeat(&ctx, HX01_BREATH_INHALE, 1);
     assert(ctx.stable_state == HX01_BREATH_INHALE);
     repeat(&ctx, HX01_BREATH_NONE, 3);
     assert(ctx.stable_state == HX01_BREATH_NONE);
 
-    repeat(&ctx, HX01_BREATH_INHALE, 3);
+    repeat(&ctx, HX01_BREATH_INHALE, 10);
     assert(ctx.stable_state == HX01_BREATH_INHALE);
     repeat(&ctx, HX01_BREATH_INHALE, 3000);
     assert(ctx.inhale_frames == HX01_EVENT_FRAMES);
@@ -43,8 +51,8 @@ static void test_weak_continuity(void)
 {
     hx01_dsp_ctx_t ctx;
     hx01_dsp_init(&ctx, 120, 100);
-    repeat(&ctx, HX01_BREATH_INHALE, 3);
-    for (int frame = 0; frame < 20; frame++) {
+    repeat(&ctx, HX01_BREATH_INHALE, 10);
+    for (int frame = 0; frame < 10; frame++) {
         track_phase(&ctx, HX01_BREATH_INHALE, frame % 2 == 0);
     }
     repeat(&ctx, HX01_BREATH_NONE, 8);
