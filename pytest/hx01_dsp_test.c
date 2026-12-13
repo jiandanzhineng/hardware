@@ -30,13 +30,27 @@ static void test_inhale(void)
     repeat(&ctx, HX01_BREATH_INHALE, 3);
     assert(ctx.stable_state == HX01_BREATH_INHALE);
     repeat(&ctx, HX01_BREATH_INHALE, 3000);
-    assert(ctx.inhale_frames == 40);
+    assert(ctx.inhale_frames == HX01_EVENT_FRAMES);
     repeat(&ctx, HX01_BREATH_NONE, 8);
     assert(ctx.stable_state == HX01_BREATH_INHALE);
     repeat(&ctx, HX01_BREATH_INHALE, 2);
     repeat(&ctx, HX01_BREATH_NONE, 9);
     assert(ctx.stable_state == HX01_BREATH_NONE);
     assert(!ctx.inhale_score && !ctx.inhale_frames);
+}
+
+static void test_weak_continuity(void)
+{
+    hx01_dsp_ctx_t ctx;
+    hx01_dsp_init(&ctx, 120, 100);
+    repeat(&ctx, HX01_BREATH_INHALE, 3);
+    for (int frame = 0; frame < 20; frame++) {
+        track_phase(&ctx, HX01_BREATH_INHALE, frame % 2 == 0);
+    }
+    repeat(&ctx, HX01_BREATH_NONE, 8);
+    assert(ctx.stable_state == HX01_BREATH_INHALE);
+    repeat(&ctx, HX01_BREATH_NONE, 1);
+    assert(ctx.stable_state == HX01_BREATH_NONE);
 }
 
 static void test_reversal(void)
@@ -76,6 +90,7 @@ static void test_calibration(void)
 int main(void)
 {
     test_inhale();
+    test_weak_continuity();
     test_reversal();
     test_calibration();
     puts("HX01 DSP tests passed");

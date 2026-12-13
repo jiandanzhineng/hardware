@@ -14,7 +14,8 @@
 #define HX01_START_FRAMES       3
 #define HX01_REVERSAL_FRAMES    5
 #define HX01_INHALE_SCORE       8
-#define HX01_EVENT_FRAMES       40
+#define HX01_EVENT_FRAMES       20
+#define HX01_RELEASE_FRAMES     9
 #define HX01_DEFAULT_NOISE_RMS  245.0f
 #define HX01_MIN_NOISE_RMS      40.0f
 #define HX01_MAX_NOISE_RMS      1200.0f
@@ -231,7 +232,7 @@ static void track_phase(hx01_dsp_ctx_t *ctx, int prediction, bool inhale)
         ctx->inhale_score--;
     }
     if (prediction == ctx->stable_state) {
-        if (prediction == HX01_BREATH_INHALE && inhale && ctx->inhale_frames < HX01_EVENT_FRAMES) {
+        if (prediction == HX01_BREATH_INHALE && ctx->inhale_frames < HX01_EVENT_FRAMES) {
             ctx->inhale_frames++;
         }
         ctx->cand_state = prediction;
@@ -246,8 +247,8 @@ static void track_phase(hx01_dsp_ctx_t *ctx, int prediction, bool inhale)
     if (prediction == HX01_BREATH_INHALE) {
         if (ctx->stable_state == HX01_BREATH_EXHALE) required = HX01_REVERSAL_FRAMES;
         else if (inhale && ctx->inhale_score >= HX01_INHALE_SCORE) required = 1;
-    } else if (prediction == HX01_BREATH_NONE && ctx->stable_state == HX01_BREATH_INHALE) {
-        required += ctx->inhale_frames / 6;
+    } else if (prediction == HX01_BREATH_NONE && ctx->inhale_frames >= HX01_EVENT_FRAMES) {
+        required = HX01_RELEASE_FRAMES;
     }
     if (++ctx->cand_count < required) return;
 
