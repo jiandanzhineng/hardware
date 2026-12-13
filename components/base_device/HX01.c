@@ -372,6 +372,11 @@ static void hx01_audio_task(void *arg)
             dsp_us_sum += elapsed_us;
             if (elapsed_us > dsp_us_peak) dsp_us_peak = elapsed_us;
             dsp_frames++;
+            if (dsp_frames % 40 == 0 && s_dsp.sensitivity >= 70) {
+                ESP_LOGI(TAG, "HX01 window: active=%d direction=%d score=%u",
+                         __builtin_popcount(s_dsp.active_bins), __builtin_popcount(s_dsp.inhale_bins),
+                         (unsigned)s_dsp.inhale_score);
+            }
             portENTER_CRITICAL(&s_state_mux);
             s_shared_state = res.breath_state;
             s_shared_intensity = res.breath_intensity;

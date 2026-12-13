@@ -45,6 +45,11 @@ typedef struct {
     int   cand_state;
     int   cand_count;
     float intensity_ema;
+    uint16_t active_bins;
+    uint16_t inhale_bins;
+    uint8_t bin_frames;
+    uint8_t bin_active;
+    bool bin_inhale;
     uint8_t inhale_score;
     uint8_t inhale_frames;
     bool  calibration_stopped_event;
