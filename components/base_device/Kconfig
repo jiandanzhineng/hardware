@@ -65,6 +65,11 @@ menu "Device Selectionaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 			bool "HX01"
 			help
 				HX01 breath monitoring module (MIC ADC + on-device DSP)
+
+		config DEVICE_SK02
+			bool "SK02"
+			help
+				SK02 smart pulse lock device
 	endchoice
 
 endmenu
