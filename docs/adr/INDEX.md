@@ -2,6 +2,7 @@
 
 > 自动生成，勿手改。更新：`python E:\smart\tools\memory-index\memory_index.py --path <本层级目录>`
 
+- 2026-11-26 [SK02 脉冲电磁锁固件规范](2026-11-26-sk02-firmware-spec.md) — SK02 脉冲电磁锁固件核心行为、按键与休眠规范
 - 2026-09-17 [DAN01 加入发版编译](2026-09-17-dan01-in-release-build.md) — DAN01 加入发版编译矩阵，并发一版
 - 2026-09-17 [DAN01 按 SCH V1.2 引脚](2026-09-17-dan01-pins-sch-v1-2.md) — DAN01 引脚以 ESP32-C3-DAN 原理图 SCH V1.2 为准
 - 2026-09-05 [姿态子设备属性原则](2026-09-05-attitude-subdevice-attributes.md) — 姿态子设备要有 battery，不建重复属性，上层可算的不上报

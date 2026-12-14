@@ -9,7 +9,7 @@ import json
 import time
 import threading
 import argparse
-from virtual_devices import TD01Device, DianjiDevice, ZidongsuoDevice, QTZDevice, PJ01Device, QiyaDevice, DZC01Device, CUNZHI01Device, RT01Device, DAN01Device, HX01Device, BaseVirtualDevice
+from virtual_devices import TD01Device, DianjiDevice, ZidongsuoDevice, QTZDevice, PJ01Device, QiyaDevice, DZC01Device, CUNZHI01Device, RT01Device, DAN01Device, HX01Device, SK02Device, BaseVirtualDevice
 import logging
 
 # 配置日志
@@ -31,7 +31,8 @@ class DeviceManager:
         'cunzhi01': CUNZHI01Device,
         'rt01': RT01Device,
         'dan01': DAN01Device,
-        'hx01': HX01Device
+        'hx01': HX01Device,
+        'sk02': SK02Device
     }
     
     def __init__(self):
