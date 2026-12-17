@@ -1279,6 +1279,148 @@ class HX01Device(BaseVirtualDevice):
                 time.sleep(1)
 
 
+class SK02Device(BaseVirtualDevice):
+    """SK02 脉冲电磁锁设备。"""
+
+    def __init__(self, device_id: str, **kwargs):
+        super().__init__(device_id, "SK02", **kwargs)
+        self.properties.update({
+            "open": {"value": 1, "readable": True, "writeable": True},
+            "button0": {"value": 0, "readable": True, "writeable": False},
+            "button1": {"value": 0, "readable": True, "writeable": False},
+            "lock_ttl": {"value": 0, "readable": True, "writeable": True},
+            "game_guard": {"value": 0, "readable": True, "writeable": True},
+        })
+        self.properties["battery"]["value"] = 0
+        self._last_pulse_ts = 0.0
+        self._lock_deadline_ts = 0.0
+        self._lock_last_ttl_s = 600
+        self._guard_active = False
+        self._ttl_lock = threading.Lock()
+        self._ttl_thread = None
+
+    def _device_init(self):
+        self.logger.info("SK02 device initialized - unlocked (open=1)")
+        self._ttl_thread = threading.Thread(target=self._lock_ttl_task, daemon=True)
+        self._ttl_thread.start()
+
+    def _lock_ttl_task(self):
+        while self.running:
+            time.sleep(0.25)
+            self._check_deadline()
+
+    def _release(self, source):
+        self._guard_active = False
+        self._lock_deadline_ts = 0.0
+        self._lock_last_ttl_s = 600
+        self.properties["open"]["value"] = 1
+        self.properties["game_guard"]["value"] = 0
+        self.properties["lock_ttl"]["value"] = 0
+        self._trigger_unlock_pulse(source)
+
+    def _check_deadline(self):
+        with self._ttl_lock:
+            if not self._lock_deadline_ts:
+                return
+            remain = self._lock_deadline_ts - time.monotonic()
+            if remain > 0:
+                self.properties["lock_ttl"]["value"] = math.ceil(remain)
+                return
+            self._release("ttl_expired")
+        self._send_property_response("open", 0)
+        self._send_property_response("lock_ttl", 0)
+
+    def _trigger_unlock_pulse(self, source: str):
+        now = time.monotonic()
+        if now - self._last_pulse_ts < 3.0:
+            self.logger.warning(f"SK02 unlock pulse rejected (source={source}): cooldown")
+            return
+        self._last_pulse_ts = now
+        self.logger.info(f"SK02 unlock pulse 500ms (source={source})")
+
+    def _on_property_changed(self, property_name: str, value: Any, msg_id: int):
+        if property_name == "game_guard":
+            with self._ttl_lock:
+                now = time.monotonic()
+                if value == 0 or (self._lock_deadline_ts and now >= self._lock_deadline_ts):
+                    self._release("game_end")
+                elif value == 1 and not self._guard_active and self._lock_deadline_ts:
+                    self._release("existing_lease")
+                elif (value == 1 and not self._guard_active) or (value == 2 and self._guard_active):
+                    self._guard_active = True
+                    self._lock_deadline_ts = now + 30
+                    self.properties["lock_ttl"]["value"] = 30
+                self.properties["game_guard"]["value"] = int(self._guard_active)
+        elif property_name == "open":
+            unlocked = 1 if value else 0
+            with self._ttl_lock:
+                if self._guard_active:
+                    self.properties["open"]["value"] = 1
+                    if unlocked:
+                        self._release("set_open")
+                    return
+                self.properties["open"]["value"] = unlocked
+                if unlocked:
+                    self._lock_deadline_ts = 0.0
+                    self._lock_last_ttl_s = 600
+                    self.properties["lock_ttl"]["value"] = 0
+                else:
+                    ttl = self._lock_last_ttl_s if self._lock_last_ttl_s > 0 else 600
+                    self._lock_deadline_ts = time.monotonic() + ttl
+                    self.properties["lock_ttl"]["value"] = ttl
+            if unlocked:
+                self._trigger_unlock_pulse("set_open")
+            else:
+                self.logger.info(f"SK02 locked (open=0, lease={self.properties['lock_ttl']['value']}s)")
+        elif property_name == "lock_ttl":
+            with self._ttl_lock:
+                if self._guard_active:
+                    if value == 0:
+                        self._release("ttl_zero")
+                    else:
+                        self.properties["lock_ttl"]["value"] = max(0, math.ceil(self._lock_deadline_ts - time.monotonic()))
+                    return
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return
+            if not math.isfinite(value) or value < 0 or value > 86400 or value != int(value):
+                with self._ttl_lock:
+                    if self.properties["open"]["value"] == 0 and self._lock_deadline_ts > 0:
+                        remain = self._lock_deadline_ts - time.monotonic()
+                        self.properties["lock_ttl"]["value"] = max(1, math.ceil(remain)) if remain > 0 else 0
+                    else:
+                        self.properties["lock_ttl"]["value"] = 0
+                self.logger.warning(f"Ignoring invalid lock_ttl value: {value}")
+                return
+            ttl = int(value)
+            unlocked_by_zero = False
+            with self._ttl_lock:
+                is_locked = (self.properties["open"]["value"] == 0)
+                if ttl > 0:
+                    self._lock_last_ttl_s = ttl
+                    if is_locked:
+                        self._lock_deadline_ts = time.monotonic() + ttl
+                        self.properties["lock_ttl"]["value"] = ttl
+                    else:
+                        self._lock_deadline_ts = 0.0
+                        self.properties["lock_ttl"]["value"] = 0
+                else:
+                    self._lock_deadline_ts = 0.0
+                    self._lock_last_ttl_s = 600
+                    self.properties["lock_ttl"]["value"] = 0
+                    if is_locked:
+                        self.properties["open"]["value"] = 1
+                        unlocked_by_zero = True
+            if unlocked_by_zero:
+                self.logger.info("SK02 lock_ttl=0 while locked: open=1 (no pulse)")
+                self._send_property_response("open", 0)
+                self._send_property_response("lock_ttl", 0)
+
+    def _on_action(self, data: Dict[str, Any]):
+        if data.get("action") == "unlock":
+            with self._ttl_lock:
+                self._release("action_unlock")
+
+
 if __name__ == "__main__":
     # 测试代码
     devices = []

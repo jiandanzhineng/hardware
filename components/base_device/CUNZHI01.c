@@ -38,8 +38,7 @@ static const char *TAG = "CUNZHI01";
 #define MOTOR_DUTY_RES           LEDC_TIMER_13_BIT // 8191 resolution
 #define MOTOR_FREQ               5000
 
-#ifndef CONFIG_CUNZHI01_MOTOR_PWM_TEST
-// Off at 0. The test motor first spun at 9 PWM counts.
+// Power 0 stops the motor. Levels 1..255 map to 9..8191 PWM counts.
 // For power 1..255: round(9 + 8182 * expm1(1.8 * (power - 1) / 254) / expm1(1.8)).
 static const uint16_t motor_duty_by_power[] = {
        0,    9,   21,   32,   44,   56,   67,   79,
@@ -77,7 +76,6 @@ static const uint16_t motor_duty_by_power[] = {
 };
 _Static_assert(sizeof(motor_duty_by_power) / sizeof(motor_duty_by_power[0]) == 256,
                "Expected one duty value per motor power level");
-#endif
 
 // Boost PWM Configuration
 #define BOOST_TIMER              LEDC_TIMER_1
@@ -604,11 +602,7 @@ static void motor_apply_locked(int power) {
     if (power < 0) power = 0;
     if (power > 255) power = 255;
 
-#ifdef CONFIG_CUNZHI01_MOTOR_PWM_TEST
-    uint32_t duty = (uint32_t)power;
-#else
-    uint32_t duty = motor_duty_by_power[power];
-#endif
+    const uint32_t duty = motor_duty_by_power[power];
     ledc_set_duty(MOTOR_MODE, MOTOR_CHANNEL, duty);
     ledc_update_duty(MOTOR_MODE, MOTOR_CHANNEL);
 }

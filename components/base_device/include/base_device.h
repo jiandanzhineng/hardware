@@ -17,6 +17,7 @@
 #define DEVICE_RT01 10
 #define DEVICE_DAN01 11
 #define DEVICE_HX01 12
+#define DEVICE_SK02 13
 
 
 #ifdef CONFIG_DEVICE_TD01
@@ -92,6 +93,15 @@
     #define CONNECTED_LED GPIO_NUM_7
 #endif
 
+#ifdef CONFIG_DEVICE_SK02
+    #define DEVICE_TYPE_INDEX DEVICE_SK02
+    #define DEVICE_TYPE_NAME "SK02"
+    #define CONNECTED_LED GPIO_NUM_4
+    #define CONNECTED_LED_HIGH_ENABLE
+    #define CONNECTED_LED_IDLE_BREATHING 1
+    #define DEVICE_CUSTOM_SLEEP_MODE 1
+#endif
+
 
 #ifdef CONNECTED_LED_HIGH_ENABLE
     #define CONNECTED_CLOSED_LED_LEVEL 0
@@ -144,6 +154,9 @@ bool device_first_ready_has_failed(void);
 void device_set_ota_output_lock(bool locked);
 bool device_is_ota_output_locked(void);
 void device_safe_stop_outputs(void);
+#ifdef CONFIG_DEVICE_SK02
+bool sk02_release_busy(void);
+#endif
 bool device_is_ready(void);
 void device_report_all_properties(void);
 // Serializes once, publishes to MQTT and serial when available, and releases root.
@@ -158,3 +171,4 @@ void update_last_msg_time(void);
 void device_update_property_int(const char *name, int v);
 void device_update_property_float(const char *name, float v);
 void device_update_property_string(const char *name, const char *v);
+void device_led_force_off(void);

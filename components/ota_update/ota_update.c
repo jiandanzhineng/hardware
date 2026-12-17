@@ -131,6 +131,16 @@ bool ota_try_begin(void) {
     }
     portEXIT_CRITICAL(&s_ota_state_mux);
 
+#ifdef CONFIG_DEVICE_SK02
+    // Reserve OTA first, then check the release state without holding a spinlock.
+    if (can_begin && sk02_release_busy()) {
+        portENTER_CRITICAL(&s_ota_state_mux);
+        s_ota_in_progress = false;
+        portEXIT_CRITICAL(&s_ota_state_mux);
+        ESP_LOGW(TAG, "OTA deferred: SK02 release protection active");
+        return false;
+    }
+#endif
     return can_begin;
 }
 
