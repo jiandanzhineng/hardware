@@ -67,4 +67,12 @@ menu "Device Selectionaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 				HX01 breath monitoring module (MIC ADC + on-device DSP)
 	endchoice
 
+	config CUNZHI01_MOTOR_PWM_TEST
+		bool "CUNZHI01 motor startup calibration (one PWM count per level)"
+		depends on DEVICE_CUNZHI01
+		default n
+		help
+			For bench testing only. Power 0..255 maps directly to 13-bit
+			PWM counts 0..255 instead of the normal full-range curve.
+
 endmenu
