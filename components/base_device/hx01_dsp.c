@@ -11,7 +11,13 @@
 
 #define HX01_EMA_ALPHA          0.45f
 #define HX01_INTENSITY_ALPHA    0.50f
-#define HX01_DEBOUNCE_FRAMES    3       /* 3 帧 × 25ms = 75ms */
+#define HX01_START_FRAMES       3
+#define HX01_REVERSAL_FRAMES    5
+#define HX01_INHALE_SCORE       10
+#define HX01_BIN_FRAMES         5
+#define HX01_WEAK_SENSITIVITY   70
+#define HX01_EVENT_FRAMES       20
+#define HX01_RELEASE_FRAMES     9
 #define HX01_DEFAULT_NOISE_RMS  245.0f
 #define HX01_MIN_NOISE_RMS      40.0f
 #define HX01_MAX_NOISE_RMS      1200.0f
@@ -217,6 +223,91 @@ static void extract_base_feature(const uint16_t *win, float dc, float *out_feat,
     out_feat[34] = flat;
 }
 
+static void clear_weak_window(hx01_dsp_ctx_t *ctx)
+{
+    ctx->active_bins = 0;
+    ctx->inhale_bins = 0;
+    ctx->bin_frames = 0;
+    ctx->bin_active = 0;
+    ctx->bin_inhale = false;
+}
+
+static bool weak_inhale(hx01_dsp_ctx_t *ctx, bool audible, bool direction)
+{
+    if (ctx->sensitivity < HX01_WEAK_SENSITIVITY || ctx->stable_state == HX01_BREATH_EXHALE) {
+        return false;
+    }
+    if (audible) {
+        ctx->bin_active++;
+        ctx->bin_inhale |= direction;
+    }
+    if (++ctx->bin_frames == HX01_BIN_FRAMES) {
+        bool active = ctx->bin_active >= 3;
+        ctx->active_bins = (uint16_t)((ctx->active_bins << 1) | active);
+        ctx->inhale_bins = (uint16_t)((ctx->inhale_bins << 1) | (active && ctx->bin_inhale));
+        ctx->bin_frames = 0;
+        ctx->bin_active = 0;
+        ctx->bin_inhale = false;
+    }
+    if (!audible) return false;
+    bool holding = ctx->stable_state == HX01_BREATH_INHALE;
+    return __builtin_popcount(ctx->active_bins) >= (holding ? 6 : 8) &&
+           __builtin_popcount(ctx->inhale_bins) >= (holding ? 1 : 2) &&
+           (ctx->inhale_bins & 0x0fu);
+}
+
+static void track_phase(hx01_dsp_ctx_t *ctx, int prediction, int evidence, bool weak)
+{
+    if (ctx->stable_state == HX01_BREATH_NONE) {
+        if (prediction == HX01_BREATH_INHALE && evidence) {
+            ctx->inhale_score += evidence;
+        } else if (prediction == HX01_BREATH_EXHALE || ctx->inhale_score <= 2) {
+            ctx->inhale_score = 0;
+        } else {
+            ctx->inhale_score -= 2;
+        }
+        if (prediction != HX01_BREATH_EXHALE && (weak || ctx->inhale_score >= HX01_INHALE_SCORE)) {
+            ctx->stable_state = HX01_BREATH_INHALE;
+            ctx->inhale_frames = weak ? HX01_EVENT_FRAMES : HX01_INHALE_SCORE;
+            ctx->inhale_score = 0;
+            ctx->cand_count = 0;
+            return;
+        }
+        if (prediction == HX01_BREATH_INHALE) {
+            ctx->cand_count = 0;
+            return;
+        }
+    }
+    if (weak && ctx->stable_state == HX01_BREATH_INHALE && prediction == HX01_BREATH_NONE) {
+        prediction = HX01_BREATH_INHALE;
+    }
+    if (prediction == ctx->stable_state) {
+        if (prediction == HX01_BREATH_INHALE && ctx->inhale_frames < HX01_EVENT_FRAMES) {
+            ctx->inhale_frames++;
+        }
+        ctx->cand_state = prediction;
+        ctx->cand_count = 0;
+        return;
+    }
+    if (prediction != ctx->cand_state) {
+        ctx->cand_state = prediction;
+        ctx->cand_count = 0;
+    }
+    int required = HX01_START_FRAMES;
+    if (prediction == HX01_BREATH_INHALE) {
+        required = HX01_REVERSAL_FRAMES;
+    } else if (prediction == HX01_BREATH_NONE && ctx->inhale_frames >= HX01_EVENT_FRAMES) {
+        required = HX01_RELEASE_FRAMES;
+    }
+    if (++ctx->cand_count < required) return;
+
+    ctx->stable_state = prediction;
+    ctx->cand_count = 0;
+    ctx->inhale_frames = 0;
+    ctx->inhale_score = 0;
+    clear_weak_window(ctx);
+}
+
 static void process_one_frame(hx01_dsp_ctx_t *ctx, hx01_dsp_result_t *out)
 {
     memset(out, 0, sizeof(*out));
@@ -236,6 +327,8 @@ static void process_one_frame(hx01_dsp_ctx_t *ctx, hx01_dsp_result_t *out)
 
     /* 若正在执行环境底噪校准，只需计算 RMS 与 DC，跳过 FFT */
     if (ctx->cal_active) {
+        out->state_changed = ctx->calibration_stopped_event;
+        ctx->calibration_stopped_event = false;
         int32_t dc_q4 = (int32_t)(ctx->dc_est * 16.0f + 0.5f);
         int64_t sum_sq_q8 = 0;
         for (int i = 0; i < HX01_WIN_SAMPLES; i++) {
@@ -332,38 +425,31 @@ static void process_one_frame(hx01_dsp_ctx_t *ctx, hx01_dsp_result_t *out)
         ctx->prob_ema[c] = HX01_EMA_ALPHA * probs[c] + (1.0f - HX01_EMA_ALPHA) * ctx->prob_ema[c];
     }
 
-    int pred = 0;
-    if (ctx->prob_ema[1] > ctx->prob_ema[pred]) pred = 1;
-    if (ctx->prob_ema[2] > ctx->prob_ema[pred]) pred = 2;
-
-    /* 连续 3 帧（75ms）防抖状态机 */
-    if (pred == ctx->stable_state) {
-        ctx->cand_state = pred;
-        ctx->cand_count = 0;
-    } else if (pred == ctx->cand_state) {
-        ctx->cand_count++;
-        if (ctx->cand_count >= HX01_DEBOUNCE_FRAMES) {
-            ctx->stable_state = pred;
-            ctx->cand_count = 0;
-            out->state_changed = true;
-        }
-    } else {
-        ctx->cand_state = pred;
-        ctx->cand_count = 1;
-    }
-
+    int previous = ctx->stable_state;
+    float ratio = rms / ctx->noise_rms;
+    int pred = HX01_BREATH_NONE;
+    if (ctx->prob_ema[1] > ctx->prob_ema[pred]) pred = HX01_BREATH_EXHALE;
+    if (ctx->prob_ema[2] > ctx->prob_ema[pred]) pred = HX01_BREATH_INHALE;
     /* 归一化气流强度 0-100（相对底噪对数映射） */
-    float ratio = rms / fmaxf(ctx->noise_rms, 30.0f);
     float raw_intensity = 0.0f;
     if (ratio > 1.25f) {
         /* ratio=1.25 -> 0, ratio=6.5 -> 100 */
         raw_intensity = 100.0f * log10f(ratio / 1.25f) / log10f(6.5f / 1.25f);
         raw_intensity = clampf(raw_intensity, 0.0f, 100.0f);
     }
-    if (ctx->stable_state == HX01_BREATH_NONE && rms < gate_rms) {
+    if (rms < gate_rms && ctx->stable_state == HX01_BREATH_NONE) {
         raw_intensity = 0.0f;
     }
     ctx->intensity_ema = HX01_INTENSITY_ALPHA * raw_intensity + (1.0f - HX01_INTENSITY_ALPHA) * ctx->intensity_ema;
+    float inhale = probs[HX01_BREATH_INHALE];
+    bool weak = weak_inhale(ctx, rms >= gate_rms && ctx->intensity_ema >= 2.5f,
+                           inhale >= 0.20f && inhale > probs[HX01_BREATH_EXHALE]);
+    int evidence = 0;
+    if (inhale >= 0.55f && ratio > 1.25f) {
+        evidence = ratio >= 2.0f ? 2 : 1;
+    }
+    track_phase(ctx, pred, evidence, weak);
+    out->state_changed = previous != ctx->stable_state;
     int intensity_int = (int)(ctx->intensity_ema + 0.5f);
     if (intensity_int < 0) intensity_int = 0;
     if (intensity_int > 100) intensity_int = 100;
@@ -391,12 +477,19 @@ void hx01_dsp_set_sensitivity(hx01_dsp_ctx_t *ctx, int sensitivity)
 {
     if (sensitivity < 0) sensitivity = 0;
     if (sensitivity > 100) sensitivity = 100;
+    if (ctx->sensitivity != sensitivity) {
+        clear_weak_window(ctx);
+        ctx->inhale_score = 0;
+    }
     ctx->sensitivity = sensitivity;
 }
 
 void hx01_dsp_start_calibration(hx01_dsp_ctx_t *ctx, int frames)
 {
     if (frames <= 0) frames = 80;
+    bool active = ctx->stable_state != HX01_BREATH_NONE || ctx->calibration_stopped_event;
+    hx01_dsp_init(ctx, ctx->noise_rms, ctx->sensitivity);
+    ctx->calibration_stopped_event = active;
     ctx->cal_active       = true;
     ctx->cal_frames_left  = frames;
     ctx->cal_frames_total = frames;
