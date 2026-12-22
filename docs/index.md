@@ -1,16 +1,19 @@
 # 硅基之下 硬件相关 文档
 
-欢迎来到 Project TD 文档中心。
-
 ## 文档列表
 
-- [Feature](Feature.md)
+- [开发笔记](note.md)：IDF 环境、各型号独立编译命令、板测记录
+- [发版步骤](agent/发版.md)
+- [固件发布位置说明](固件发布位置说明.md)：OSS 地址、version.json 格式
+- [OTA 升级方案](自动OTA方案.md)：MQTT 手动触发 OTA 的协议与实现（文件名沿用"自动"，实际为手动触发）
 - [Device API Reference](device_api_reference.md)
 - [MQTT消息类型与格式](MQTT消息类型与格式.md)
 - [设备连接方式说明](设备连接方式说明.md)
 - [BLE操作设备指南](BLE操作设备指南.md)
-- [OTA升级实现指南](OTA升级实现指南.md)
 - [新增设备类型指南](新增设备类型指南.md)
+- [Python虚拟设备实现指南](Python虚拟设备实现指南.md)
+- [CUNZHI01 APP开发说明](app/CUNZHI01_APP开发说明.md)
+- [串口调试接口 Design](plan/串口调试接口Design.md)
 
 ## 设备定义
 
