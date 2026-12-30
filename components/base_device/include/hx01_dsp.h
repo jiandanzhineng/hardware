@@ -10,12 +10,14 @@ extern "C" {
 
 typedef enum {
     HX01_BREATH_NONE   = 0,
-    HX01_BREATH_EXHALE = 1,
+    HX01_BREATH_ACTIVE = 1,
+    /* 兼容旧枚举名：底层已将呼气/吸气合并为二态（0=静息, 1=呼吸中），不再输出 2 */
+    HX01_BREATH_EXHALE = HX01_BREATH_ACTIVE,
     HX01_BREATH_INHALE = 2,
 } hx01_breath_state_t;
 
 typedef struct {
-    int   breath_state;     /* 0=none, 1=exhale, 2=inhale（防抖后稳定状态） */
+    int   breath_state;     /* 0=静息(HX01_BREATH_NONE), 1=呼吸中(HX01_BREATH_ACTIVE)，不再输出 2 */
     int   breath_intensity; /* 0-100 归一化气流强度 */
     float frame_rms;        /* 当前帧 AC RMS（调试用） */
     bool  state_changed;    /* 本帧是否发生稳定状态跳变 */
@@ -39,19 +41,18 @@ typedef struct {
     /* 参数：灵敏度 0-100（默认 50） */
     int   sensitivity;
 
-    /* 概率 EMA 与防抖状态机 */
-    float prob_ema[3];
+    /* 二分类概率 EMA（[0]=静息, [1]=呼吸中）与防抖状态机 */
+    float prob_ema[2];
     int   stable_state;
     int   cand_state;
     int   cand_count;
     float intensity_ema;
     uint16_t active_bins;
-    uint16_t inhale_bins;
-    uint8_t bin_frames;
-    uint8_t bin_active;
-    bool bin_inhale;
-    uint8_t inhale_score;
-    uint8_t inhale_frames;
+    uint16_t breath_bins;
+    uint8_t  bin_frames;
+    uint8_t  bin_active;
+    bool     bin_breath;
+    uint8_t  active_frames;
     bool  calibration_stopped_event;
 
     /* 底噪校准状态 */
