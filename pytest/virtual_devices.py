@@ -1247,33 +1247,35 @@ class HX01Device(BaseVirtualDevice):
     def _breath_loop(self):
         started = time.monotonic()
         last_state = 0
+        last_report = 0.0
         while self.running:
             try:
-                phase = (time.monotonic() - started) % 5.0
-                if phase < 1.8:
-                    state, intensity = 2, int(round(65 * math.sin(math.pi * phase / 1.8)))
-                elif phase < 2.2:
-                    state, intensity = 0, 0
-                elif phase < 4.2:
-                    state, intensity = 1, int(round(75 * math.sin(math.pi * (phase - 2.2) / 2.0)))
+                now = time.monotonic()
+                phase = (now - started) % 5.0
+                if phase < 2.2:
+                    state, intensity = 1, int(round(70 * math.sin(math.pi * phase / 2.2)))
                 else:
                     state, intensity = 0, 0
 
                 self.properties["breath_state"]["value"] = state
                 self.properties["breath_intensity"]["value"] = intensity
 
-                if state != last_state and self.properties["breath_action_en"]["value"]:
-                    action = {1: "exhale_start", 2: "inhale_start", 0: "breath_stop"}[state]
+                state_changed = state != last_state
+                if state_changed and self.properties["breath_action_en"]["value"]:
+                    action = {1: "breath_start", 0: "breath_stop"}[state]
                     self._publish_message({"method": "action", "action": action})
                 last_state = state
 
-                self._publish_message({
-                    "method": "update",
-                    "breath_state": state,
-                    "breath_intensity": intensity,
-                    "button0": self.properties["button0"]["value"],
-                })
-                time.sleep(self.properties["report_delay_ms"]["value"] / 1000.0)
+                delay_s = self.properties["report_delay_ms"]["value"] / 1000.0
+                if state_changed or (now - last_report >= delay_s):
+                    self._publish_message({
+                        "method": "update",
+                        "breath_state": state,
+                        "breath_intensity": intensity,
+                        "button0": self.properties["button0"]["value"],
+                    })
+                    last_report = now
+                time.sleep(0.05)
             except Exception as e:
                 self.logger.error(f"HX01 loop error: {e}")
                 time.sleep(1)

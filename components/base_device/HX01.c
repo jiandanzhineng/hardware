@@ -99,10 +99,13 @@ static void hx01_ensure_eg(void)
     }
 }
 
+#define HX01_EDGE_QUEUE_CAP     8
+
 static portMUX_TYPE s_state_mux = portMUX_INITIALIZER_UNLOCKED;
 static int   s_shared_state = HX01_BREATH_NONE;
 static int   s_shared_intensity = 0;
-static bool  s_shared_state_changed = false;
+static uint8_t s_shared_edges[HX01_EDGE_QUEUE_CAP];
+static int   s_shared_edge_count = 0;
 static bool  s_shared_cal_done = false;
 static float s_shared_noise_rms = 245.0f;
 
@@ -373,15 +376,20 @@ static void hx01_audio_task(void *arg)
             if (elapsed_us > dsp_us_peak) dsp_us_peak = elapsed_us;
             dsp_frames++;
             if (dsp_frames % 40 == 0 && s_dsp.sensitivity >= 70) {
-                ESP_LOGI(TAG, "HX01 window: active=%d direction=%d score=%u",
-                         __builtin_popcount(s_dsp.active_bins), __builtin_popcount(s_dsp.inhale_bins),
-                         (unsigned)s_dsp.inhale_score);
+                ESP_LOGI(TAG, "HX01 window: active=%d breath=%d frames=%u",
+                         __builtin_popcount(s_dsp.active_bins),
+                         __builtin_popcount(s_dsp.breath_bins),
+                         (unsigned)s_dsp.active_frames);
             }
             portENTER_CRITICAL(&s_state_mux);
             s_shared_state = res.breath_state;
             s_shared_intensity = res.breath_intensity;
             if (res.state_changed) {
-                s_shared_state_changed = true;
+                if (s_shared_edge_count < HX01_EDGE_QUEUE_CAP) {
+                    s_shared_edges[s_shared_edge_count++] = (uint8_t)res.breath_state;
+                } else {
+                    s_shared_edges[HX01_EDGE_QUEUE_CAP - 1] = (uint8_t)res.breath_state;
+                }
             }
             if (res.cal_just_done) {
                 s_shared_cal_done = true;
@@ -466,15 +474,19 @@ static void hx01_report_task(void *arg)
 
         int state = 0;
         int intensity = 0;
-        bool state_changed = false;
+        uint8_t edges[HX01_EDGE_QUEUE_CAP];
+        int edge_count = 0;
         bool cal_done = false;
         float noise_rms = 0.0f;
 
         portENTER_CRITICAL(&s_state_mux);
         state = s_shared_state;
         intensity = s_shared_intensity;
-        state_changed = s_shared_state_changed;
-        s_shared_state_changed = false;
+        edge_count = s_shared_edge_count;
+        if (edge_count > 0) {
+            memcpy(edges, s_shared_edges, (size_t)edge_count);
+            s_shared_edge_count = 0;
+        }
         cal_done = s_shared_cal_done;
         s_shared_cal_done = false;
         noise_rms = s_shared_noise_rms;
@@ -486,12 +498,7 @@ static void hx01_report_task(void *arg)
             ESP_LOGI(TAG, "Noise calibration done: noise_rms=%.1f (saved to NVS)", noise_rms);
         }
 
-        if (state != last_reported_state) {
-            state_changed = true;
-            last_reported_state = state;
-        }
-
-        if (state != HX01_BREATH_NONE || intensity > 0) {
+        if (state != HX01_BREATH_NONE || intensity > 0 || edge_count > 0) {
             last_active_ms = ts;
             if (idle_suppressed) {
                 idle_suppressed = false;
@@ -499,16 +506,24 @@ static void hx01_report_task(void *arg)
             }
         }
 
-        if (state_changed) {
+        if (edge_count > 0) {
             force_report = true;
-            if (breath_action_en_property.value.int_value != 0) {
-                if (state == HX01_BREATH_EXHALE) {
-                    publish_action("exhale_start");
-                } else if (state == HX01_BREATH_INHALE) {
-                    publish_action("inhale_start");
-                } else {
-                    publish_action("breath_stop");
+            for (int i = 0; i < edge_count; i++) {
+                int edge_state = (int)edges[i];
+                if (edge_state == last_reported_state) {
+                    continue;
                 }
+                last_reported_state = edge_state;
+                if (breath_action_en_property.value.int_value != 0) {
+                    publish_action(edge_state == HX01_BREATH_ACTIVE ? "breath_start" : "breath_stop");
+                }
+            }
+        }
+        if (state != last_reported_state) {
+            force_report = true;
+            last_reported_state = state;
+            if (breath_action_en_property.value.int_value != 0) {
+                publish_action(state == HX01_BREATH_ACTIVE ? "breath_start" : "breath_stop");
             }
         }
 
@@ -565,7 +580,7 @@ void on_device_init(void)
     nvs_load_params(&noise_rms, &sens, &action_en);
 
     init_int_prop(&report_delay_ms_property,  "report_delay_ms",  true,  200, 50, 10000);
-    init_int_prop(&breath_state_property,     "breath_state",     false, 0,   0,  2);
+    init_int_prop(&breath_state_property,     "breath_state",     false, 0,   0,  1);
     init_int_prop(&breath_intensity_property, "breath_intensity", false, 0,   0,  100);
     init_int_prop(&sensitivity_property,      "sensitivity",      true,  sens, 0, 100);
     init_int_prop(&breath_action_en_property, "breath_action_en", true,  action_en, 0, 1);
